@@ -2,6 +2,7 @@
 import re
 
 ADDRESS = re.compile(r"^\s*(?:(?:hey|hi|hello)(?:\s*[,，.!?。！？]\s*|\s+))?spark(?:ie|y)(?=$|[\s,，:：.!?。！？]|[\u4e00-\u9fff])", re.I)
+TRAILING_ADDRESS = re.compile(r"[,，]\s*spark(?:ie|y)\s*[.!?。！？]*\s*$", re.I)
 CANCEL = re.compile(r"^(?:never\s*mind|cancel|stop)\b", re.I)
 
 

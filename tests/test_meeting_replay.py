@@ -24,6 +24,20 @@ class MeetingReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(result["passed"] for result in grade(scene, "default", trace)))
         self.assertEqual([entry["verdict"] for entry in trace if entry["type"] == "gate_decided"], ["accept"])
 
+    async def test_overlap_replays_the_accepted_request_once(self):
+        scene_id = "request-under-overlap"
+        trace = await run_baseline(scene_id, SCENARIOS[scene_id])
+        checks = grade(SCENARIOS[scene_id], "default", trace)
+        self.assertTrue(all(result["passed"] for result in checks), checks)
+
+    async def test_workspace_publish_and_voice_are_both_fenced_for_late_results(self):
+        scene_id = "stale-venue-result"
+        trace = await run_baseline(scene_id, SCENARIOS[scene_id])
+        checks = grade(SCENARIOS[scene_id], "default", trace)
+        self.assertTrue(all(result["passed"] for result in checks if result["passed"] is not None), checks)
+        self.assertEqual([entry["type"] for entry in trace if entry.get("result_id")],
+                         ["result_ready", "result_discarded"])
+
 
 class MeetingScoreTests(unittest.TestCase):
     def test_voice_variant_adds_one_submission_to_the_same_card(self):

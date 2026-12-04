@@ -32,6 +32,8 @@ TaskCenter persists request, artifact_title, transcript snapshot, worker progres
 
 Workers receive the finalized transcript snapshot available at delegation and explicit request details; later speech is not silently added. Background completion/failure creates a notification for the foreground to consider. Session end cancels unfinished work. File materialization and presentation contracts follow below.
 
+In Zoom, a final turn that explicitly retracts a uniquely named task or replaces its named subject marks the current revision obsolete. For example, “Drop the Hall A check” and “Switch from Hall A to Hall B” can invalidate an active Hall A lookup. A late obsolete result changes the task to cancelled before the result is made available to the board or the voice agent. Results are also checked after artifact materialization so that a correction arriving during that step still wins. The guard uses explicit references in English; ambiguous requests and general topic changes use the usual conversation and task controls.
+
 ### Semantic interruption and trusted human controls
 
 Interruption cancels the active response and any response.create already in flight, stops **all** transport outputs through the existing cancel-v1 barrier, discards pending PCM/resampler state, and truncates every incomplete assistant audio item at the transport's conservative progress estimate. Late chunks for cancelled responses, including previously unseen items, cannot restart playback. Cancelled items are truncated once. Generated transcript fragments are retained as explicitly unconfirmed draft context, separate from heard conversation; verified task results remain the source of truth. No native protocol changes are required.
@@ -165,15 +167,16 @@ New meetings start empty; transport resets do not erase the application's window
 The adapter reuses its warm process but creates a fresh ACP session per decision,
 so previous routing prompts do not expand the explicit eight-entry window.
 
-Final human text still enters meeting context once. Semantic classification runs
-outside turn_lock and consumes the full final utterance. A monotonically
-increasing local version fences acceptance against new speech, a newer final,
-manual controls, input failure and shutdown. Old provider-output cancellation
-does not invalidate a newer human decision. Explicit dismissal/manual-next controls
-stay local; raw speech candidates and the 350ms recovery do not wait on the model.
-Routing errors/2.5s deadlines fail silent for that utterance. Eligible task
-notifications are deferred only while a decision is pending, then use existing
-quiet/authorization rules. No task-worker conversation or lock is reused.
+Final human text enters meeting context once. Semantic classification runs outside
+turn_lock and consumes the full utterance. An explicit call can finish classification
+while someone else speaks. Accepted calls wait for the floor and are identified in
+the instructions for that response so the voice model answers the approved request.
+Fresher speech supersedes contextual checks. Manual interruption, dismissal, input
+failure and shutdown revoke both pending checks and replies waiting for the floor.
+Explicit dismissal and manual-next controls stay local. Raw speech candidates and the
+350 ms recovery keep their existing playback path. Routing errors and deadlines fail
+silent for that utterance. Eligible task notifications wait for wake checks and
+addressed replies to settle before using the usual quiet and authorization rules.
 
 Diagnostics: zoom_wake_router_config (context_entries limit), zoom_wake_router_ready/unavailable,
 zoom_wake_routing (actual context_entries count), zoom_wake_router_failed (error_type, action, latency_ms when

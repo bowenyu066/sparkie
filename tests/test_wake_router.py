@@ -303,30 +303,38 @@ class SemanticWakeTests(unittest.IsolatedAsyncioTestCase):
                  if m['type'] == 'conversation.item.create' and m['item']['role'] == 'user']
         self.assertEqual(texts, [sentence])
 
-    async def test_new_speech_and_manual_mute_fence_delayed_accept(self):
-        for manual in (False, True):
-            await self.transcript('Hey Sparkie, reply.', ident=str(manual))
-            _, future = await self.router.calls.get()
-            if manual:
-                await asyncio.wait_for(self.agent.control({'action': 'mute'}), .2)
-            else:
-                await asyncio.wait_for(self.activity('started'), .2)
-            await self.settle(future)
-            self.assertEqual(self.creates(), 0)
-            self.assertIsNone(self.policy.chain)
-            await self.activity('stopped')
+    async def test_explicit_request_waits_through_another_speaker(self):
+        await self.transcript('Could you summarize that, Sparkie?')
+        _, future = await self.router.calls.get()
+        await asyncio.wait_for(self.activity('started', 'zoom:20:1'), .2)
+        await self.settle(future)
+        self.assertEqual(self.creates(), 0)
+        self.assertIsNone(self.policy.chain)
+        await self.activity('stopped', 'zoom:20:1')
+        self.assertEqual(self.creates(), 1)
 
-    async def test_new_final_supersedes_old_accept(self):
+    async def test_manual_mute_fences_delayed_accept(self):
+        await self.transcript('Hey Sparkie, reply.')
+        _, future = await self.router.calls.get()
+        await asyncio.wait_for(self.agent.control({'action': 'mute'}), .2)
+        await self.settle(future)
+        self.assertEqual(self.creates(), 0)
+        self.assertIsNone(self.policy.chain)
+
+    async def test_new_final_does_not_replace_an_explicit_request(self):
         await self.transcript('Hey Sparkie, reply.', ident='old')
         _, old = await self.router.calls.get()
-        old_task = self.agent.wake_pending
-        await self.transcript('Sparkie is a product.', ident='new')
+        old_task = next(iter(self.agent.wake_tasks))
+        await self.transcript('Ann, let me find my notes.', ident='new', speaker='zoom:20')
         _, new = await self.router.calls.get()
         old.set_result('accept')
         await old_task
         self.assertIsNotNone(self.agent.wake_pending)
         await self.settle(new, 'reject')
-        self.assertEqual(self.creates(), 0)
+        responses = [message for message in self.sent if message['type'] == 'response.create']
+        self.assertEqual(len(responses), 1)
+        self.assertIn('Hey Sparkie, reply.', responses[0]['response']['instructions'])
+        self.assertNotIn('Ann, let me find my notes.', responses[0]['response']['instructions'])
 
     async def test_noise_candidate_does_not_invalidate_pending_decision(self):
         await self.transcript('Hey Sparkie, reply.')
