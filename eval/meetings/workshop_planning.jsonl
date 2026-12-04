@@ -1,0 +1,95 @@
+{"at": 0, "speaker": "Ann", "text": "Okay, let's start. Thanks everyone for joining, this is the planning call for the spring robotics workshop."}
+{"at": 7, "speaker": "Bob", "text": "Hi all. Sorry, my camera is off, the wifi here is terrible."}
+{"at": 12, "speaker": "Mei", "text": "No worries. Did everyone get the draft schedule I sent on Monday?"}
+{"at": 18, "speaker": "Lee", "text": "Yes, I read it last night. It looks good overall."}
+{"at": 24, "speaker": "Ann", "text": "Great. So the main things today are the venue, food, the invitation, and whether we want a keynote."}
+{"at": 33, "speaker": "Ann", "text": "Let's start with the venue. We booked Hall A tentatively, but we expect around 180 people."}
+{"at": 42, "speaker": "Lee", "text": "Does Hall A even hold 180? I remember it being kind of small."}
+{"at": 48, "speaker": "Bob", "text": "I think it's about 150, but honestly I'm not sure."}
+{"at": 54, "speaker": "Ann", "text": "We really need to know that before Friday, because that's when the booking becomes final."}
+{"at": 62, "speaker": "Mei", "text": "If it's too small, Hall C is the backup, right?"}
+{"at": 67, "speaker": "Ann", "text": "Right, but Hall C has no projector, so we'd prefer A."}
+{"at": 75, "speaker": "Lee", "text": "Okay. Let's come back to it once someone confirms the capacity."}
+{"at": 82, "speaker": "Mei", "text": "Food next. Last year the caterer was late and the coffee ran out by ten."}
+{"at": 90, "speaker": "Bob", "text": "That was rough. People still joke about it."}
+{"at": 95, "speaker": "Ann", "text": "So do we stay with the same caterer or switch?"}
+{"at": 101, "speaker": "Mei", "text": "I'd like to compare at least two quotes before we decide."}
+{"at": 108, "speaker": "Ann", "text": "Mei, could you get those quotes this week?"}
+{"at": 112, "speaker": "Mei", "text": "Yes, I'll ask Green Table and the campus dining service and report back on Thursday."}
+{"at": 120, "speaker": "Lee", "text": "Make sure they can do vegetarian and gluten-free options. We had complaints about that."}
+{"at": 127, "speaker": "Mei", "text": "Good point, I'll include that in the request."}
+{"at": 133, "speaker": "Bob", "text": "By the way, what time does the workshop start? The draft says nine but the poster says nine thirty."}
+{"at": 140, "speaker": "Mei", "text": "It's nine thirty. The poster is right, I'll fix the draft."}
+{"at": 146, "speaker": "Bob", "text": "Okay, thanks."}
+{"at": 150, "speaker": "Ann", "text": "Sparkie, can you draft the invitation email for the participants after this meeting? Use the schedule Mei sent."}
+{"at": 158, "speaker": "Sparkie", "text": "Sure. I'll draft the invitation email from Mei's schedule and put it on the board for you to review.", "handoff": {"request": "Draft the invitation email for the workshop participants, using the schedule Mei sent. Put it on the board for Ann to review.", "title": "Invitation email draft"}}
+{"at": 166, "speaker": "Ann", "text": "Thanks. Make sure it says nine thirty."}
+{"at": 170, "speaker": "Lee", "text": "And it should include the registration link."}
+{"at": 175, "speaker": "Ann", "text": "Do we have a registration link yet?"}
+{"at": 179, "speaker": "Lee", "text": "Not yet. Someone needs to set up the form."}
+{"at": 184, "speaker": "Bob", "text": "I can do the form. I made the one for the hackathon, I'll reuse that template."}
+{"at": 191, "speaker": "Ann", "text": "Perfect. Bob owns the registration form."}
+{"at": 196, "speaker": "Lee", "text": "How many people registered for the hackathon last time, by the way? That might help us estimate."}
+{"at": 203, "speaker": "Bob", "text": "I don't remember exactly. Maybe two hundred?"}
+{"at": 208, "speaker": "Mei", "text": "I think it was less. Could be around 160."}
+{"at": 214, "speaker": "Ann", "text": "Let's not guess. It would be good to have the actual number."}
+{"at": 220, "speaker": "Lee", "text": "Now, the keynote. Do we want someone from industry this year?"}
+{"at": 227, "speaker": "Ann", "text": "I like the idea. It would draw more people."}
+{"at": 232, "speaker": "Mei", "text": "But it costs money, and we'd need to find someone in three weeks."}
+{"at": 239, "speaker": "Bob", "text": "I know someone at a robotics startup, but I'm not sure she's free."}
+{"at": 245, "speaker": "Lee", "text": "Let's think about it. What's our budget for speakers anyway?"}
+{"at": 251, "speaker": "Ann", "text": "I don't know the exact number. The department said something like two thousand for the whole event."}
+{"at": 259, "speaker": "Mei", "text": "Two thousand total has to cover food too, so a paid keynote is hard."}
+{"at": 266, "speaker": "Lee", "text": "Hmm, yeah."}
+{"at": 270, "speaker": "Ann", "text": "Let's park the keynote for a minute and look at the schedule."}
+{"at": 277, "speaker": "Mei", "text": "The morning has three tutorials and the afternoon has the hands-on session with the robot kits."}
+{"at": 285, "speaker": "Lee", "text": "Do we have enough robot kits? We had twenty last year."}
+{"at": 290, "speaker": "Bob", "text": "Some of them were broken after the last event."}
+{"at": 295, "speaker": "Lee", "text": "Someone should count how many still work before we promise hands-on for everyone."}
+{"at": 302, "speaker": "Ann", "text": "Lee, you're in the lab most days, could you check?"}
+{"at": 306, "speaker": "Lee", "text": "Sure, I'll count them on Wednesday."}
+{"at": 312, "speaker": "Mei", "text": "Thanks."}
+{"at": 316, "speaker": "Bob", "text": "Oh, I just looked it up on the facilities page. Hall A seats 200 people."}
+{"at": 323, "speaker": "Ann", "text": "Great, then Hall A works. Let's confirm the booking."}
+{"at": 328, "speaker": "Mei", "text": "I'll send the confirmation to facilities today."}
+{"at": 334, "speaker": "Ann", "text": "Sparkie, what's the weather usually like in early April here? Should we plan for people coming in wet?"}
+{"at": 342, "speaker": "Sparkie", "text": "Early April here is often rainy and around ten degrees, so a coat rack and umbrella stand near the entrance would help."}
+{"at": 351, "speaker": "Ann", "text": "Good idea, let's ask facilities for a coat rack."}
+{"at": 356, "speaker": "Mei", "text": "I'll add it to the confirmation email."}
+{"at": 361, "speaker": "Lee", "text": "Back to the keynote. Honestly with that budget I think we should skip it this year."}
+{"at": 368, "speaker": "Ann", "text": "I agree. Let's do a student lightning-talk session instead, that's free and people like it."}
+{"at": 375, "speaker": "Bob", "text": "Fine with me. I'll tell my contact maybe next year."}
+{"at": 381, "speaker": "Mei", "text": "Who organizes the lightning talks then?"}
+{"at": 385, "speaker": "Ann", "text": "I'll do that, I'll send a call for talks next week."}
+{"at": 391, "speaker": "Sparkie", "text": "I can also put together a short list of the lightning-talk formats other workshops used, if that helps."}
+{"at": 398, "speaker": "Ann", "text": "No thanks, I have a format in mind already."}
+{"at": 402, "speaker": "Lee", "text": "One more thing. We need volunteers for registration desk and for helping with the robot kits."}
+{"at": 410, "speaker": "Bob", "text": "How many do we need?"}
+{"at": 413, "speaker": "Lee", "text": "Probably six. Two at the desk and four in the hands-on room."}
+{"at": 419, "speaker": "Mei", "text": "I can ask the robotics club, they usually help."}
+{"at": 424, "speaker": "Ann", "text": "Great, Mei will ask the club."}
+{"at": 429, "speaker": "Bob", "text": "Do volunteers get a free lunch? That usually helps recruiting."}
+{"at": 435, "speaker": "Mei", "text": "I'll include them in the catering count."}
+{"at": 440, "speaker": "Ann", "text": "Okay. Anything about publicity? Where are we posting the event?"}
+{"at": 447, "speaker": "Lee", "text": "The department newsletter deadline is usually the first Monday of the month. Someone should check whether we can still make it."}
+{"at": 456, "speaker": "Bob", "text": "I'm not sure about the deadline. It may have changed this semester."}
+{"at": 462, "speaker": "Ann", "text": "Sparkie, can you find out the newsletter submission deadline?"}
+{"at": 468, "speaker": "Sparkie", "text": "I'll look up the department newsletter submission deadline and report back here.", "handoff": {"request": "Find the department newsletter submission deadline and report it.", "title": "Newsletter deadline"}}
+{"at": 475, "speaker": "Mei", "text": "Also we should post on the lab mailing list. That one has no deadline."}
+{"at": 481, "speaker": "Lee", "text": "I can post there once the invitation is ready."}
+{"at": 487, "speaker": "Ann", "text": "Good. So Lee posts to the mailing list after the invitation email is done."}
+{"at": 494, "speaker": "Bob", "text": "Should we do a photo release form for people in the hands-on session?"}
+{"at": 500, "speaker": "Ann", "text": "Hmm, I don't think we need that for an internal workshop."}
+{"at": 505, "speaker": "Mei", "text": "Last year we didn't have one and nobody complained."}
+{"at": 510, "speaker": "Bob", "text": "Okay, never mind then."}
+{"at": 514, "speaker": "Ann", "text": "Let me recap. Venue is Hall A, confirmed. Mei gets catering quotes and confirms the booking."}
+{"at": 523, "speaker": "Ann", "text": "Bob does the registration form, Lee counts the robot kits on Wednesday, I organize the lightning talks."}
+{"at": 532, "speaker": "Lee", "text": "And Sparkie drafts the invitation and checks the newsletter deadline."}
+{"at": 538, "speaker": "Ann", "text": "Right. Anything I missed?"}
+{"at": 542, "speaker": "Mei", "text": "The hackathon registration number, to estimate attendance."}
+{"at": 548, "speaker": "Bob", "text": "I'll dig it up from the old form responses, since I'm reusing that form anyway."}
+{"at": 555, "speaker": "Ann", "text": "Perfect. Next meeting same time next week?"}
+{"at": 560, "speaker": "Lee", "text": "Works for me."}
+{"at": 563, "speaker": "Mei", "text": "Same."}
+{"at": 566, "speaker": "Bob", "text": "Yep. Bye everyone."}
+{"at": 570, "speaker": "Ann", "text": "Thanks all, bye."}

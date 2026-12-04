@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from sparkie.providers import ProviderError
+from sparkie.claude_worker import ClaudeTaskWorker
 from sparkie.task_workers import CodexTaskWorker, DevinTaskWorker, configured_task_worker
 from sparkie.task_center import TaskCenter, TranscriptLedger
 from sparkie.realtime import RealtimeAgent
@@ -17,7 +18,17 @@ from sparkie.realtime import RealtimeAgent
 class ConfigurationTests(unittest.TestCase):
     def test_default_and_explicit_backend_models(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIsInstance(configured_task_worker(), CodexTaskWorker)
+            self.assertIsInstance(configured_task_worker(), ClaudeTaskWorker)
+            with patch.dict(os.environ, {'CLAUDE_MODEL': 'sonnet', 'CLAUDE_EFFORT': 'low'}):
+                self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('sonnet', 'low'))
+            self.assertIsNone(configured_task_worker().max_parallel)
+            with patch.dict(os.environ, {'SPARKIE_TASK_CONCURRENCY': '20'}):
+                self.assertEqual(configured_task_worker().max_parallel, 20)
+            for bad in ('0', '-1', 'many'):
+                with patch.dict(os.environ, {'SPARKIE_TASK_CONCURRENCY': bad}), self.assertRaises(ValueError):
+                    configured_task_worker()
+            with patch.dict(os.environ, {'SPARKIE_TASK_BACKEND': 'codex'}):
+                self.assertIsInstance(configured_task_worker(), CodexTaskWorker)
             with patch.dict(os.environ, {'SPARKIE_TASK_BACKEND': 'devin'}):
                 self.assertEqual(configured_task_worker().model, 'swe-1-6-fast')
                 with patch.dict(os.environ, {'DEVIN_MODEL': 'test-model'}):

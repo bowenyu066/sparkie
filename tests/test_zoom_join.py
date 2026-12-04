@@ -157,6 +157,10 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(progress.feed_line(b'SDK_INIT_BEGIN (check macOS Keychain prompts if this stalls)'))
         self.assertIn('Keychain', progress.snapshot()['hint'])
         for line, reason in [(b'AUTO_JOIN_VOIP result=8 enabled=0', 'audio_join_config_failed'),
+                             (b'JOIN_PREVIEW_OFF result=8', 'join_preview_config_failed'),
+                             (b'PASSCODE_PROMPTS_OFF result=8', 'join_preview_config_failed'),
+                             (b'JOIN_INFO_REQUIRED type=2', 'meeting_passcode_rejected'),
+                             (b'JOIN_INFO_REQUIRED type=3', 'join_info_required'),
                              (b'AUDIO_SOURCE_SET result=8', 'audio_source_failed'),
                              (b'JOIN_VOIP result=8', 'audio_join_failed')]:
             with self.subTest(line=line):
@@ -166,6 +170,9 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
                     self.meeting.check_join_progress()
                 self.assertEqual(caught.exception.reason, reason)
         self.assertFalse(progress.feed_line(b'JOIN_VOIP_BEGIN private details'))
+        none = NativeJoinProgress(self.log)
+        self.assertTrue(none.feed_line(b'JOIN_INFO_REQUIRED type=0'))
+        self.assertIsNone(none.failure)
 
     async def test_handshake_hang_is_monitored_and_cancelled(self):
         self.write(['MEETING_STATUS state=1 error=101 reason=0'])

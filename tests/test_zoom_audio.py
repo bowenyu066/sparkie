@@ -486,6 +486,24 @@ class ZoomMacVoiceTests(unittest.IsolatedAsyncioTestCase):
         ended = dict(events)['zoom_meeting_ended']
         self.assertEqual(ended['meeting_end_reason'], 2)
 
+    async def test_meeting_end_after_a_long_log_is_still_clean(self):
+        # Live: a 19-minute meeting left 676 KB of audio diagnostics after the join was read.
+        self.meeting.runtime.mkdir(parents=True)
+        log = self.meeting.runtime / 'sdk.log'
+        log.write_text('MEETING_STATUS state=3 error=101 reason=0\n')
+        self.meeting.join_progress.read()
+        with log.open('a') as stream:
+            stream.write('ZOOM_AUDIO_FRAME_RECEIVED frames=1 bytes=640 sample_rate=32000 channels=1\n' * 12000)
+            stream.write('MEETING_STATUS state=4 error=101 reason=0\nMEETING_STATUS state=7 error=101 reason=2\n')
+        self.meeting.reader = asyncio.StreamReader()
+        events = []
+        self.meeting.on_event = lambda kind, **kw: events.append(kind)
+        self.meeting.reader.feed_eof()
+        await self.meeting.receive()
+        self.assertTrue(self.meeting.meeting_ended)
+        self.assertIn('zoom_meeting_ended', events)
+        self.assertNotIn('audio_failed', events)
+
     async def test_socket_eof_without_meeting_end_stays_failed(self):
         self.meeting.runtime.mkdir(parents=True)
         (self.meeting.runtime / 'sdk.log').write_text('MEETING_STATUS state=3 error=101 reason=0\n')

@@ -3,15 +3,54 @@ import asyncio
 from contextlib import aclosing
 from dataclasses import replace
 
+import numpy as np
+
 from .audio import AudioFrame
 from .contracts import SpeechActivity
 from .providers import ProviderError
 
 
+class SoundOnset:
+    """Notices a participant starting to make sound from the loudness of their own audio, within
+    tens of milliseconds, long before a speech service reports speech. Only a hint: it may be a
+    cough or a door, so it pauses Sparkie's audio until speech is confirmed and never stops it."""
+    LEVEL = 600          # RMS of 16-bit samples, about -35 dBFS; Zoom's noise suppression keeps silence far below
+    ONSET_MS = 60        # this much sound in a row starts a burst
+    RELEASE_MS = 400     # this much quiet (or no audio at all) ends it
+
+    def __init__(self):
+        self.loud_ms, self.quiet_ms, self.sounding, self.last_end = 0.0, 0.0, False, None
+
+    def feed(self, timestamp_ms, pcm):
+        """True on the frame where a new burst of sound starts."""
+        duration = len(pcm) / 64  # 32 kHz mono 16-bit
+        gap = timestamp_ms - self.last_end if self.last_end is not None else 0
+        if gap >= 5:
+            # Zoom sent nothing for a while: that was quiet, and it breaks a run of loud frames.
+            self.loud_ms = 0.0
+            self.quiet_ms += gap
+            if self.quiet_ms >= self.RELEASE_MS:
+                self.sounding = False
+        self.last_end = timestamp_ms + duration
+        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
+        if float(np.sqrt(np.mean(samples * samples))) >= self.LEVEL:
+            self.loud_ms += duration
+            self.quiet_ms = 0.0
+            if not self.sounding and self.loud_ms >= self.ONSET_MS:
+                self.sounding = True
+                return True
+        else:
+            self.loud_ms = 0.0
+            self.quiet_ms += duration
+            if self.quiet_ms >= self.RELEASE_MS:
+                self.sounding = False
+        return False
+
+
 class ParticipantEars:
     def __init__(self, factory, *, speaker_name=lambda ident: ident, is_self=lambda ident: False,
                  idle_seconds=1.5, max_streams=32, queue_frames=500, on_event=None, speech_events=False,
-                 continuous_silence=False):
+                 continuous_silence=False, sound_onsets=False):
         if not 1 <= max_streams <= 64 or idle_seconds <= 0:
             raise ValueError('Invalid participant STT limits')
         self.factory, self.speaker_name, self.is_self = factory, speaker_name, is_self
@@ -20,10 +59,13 @@ class ParticipantEars:
         self.on_ready = None
         self.speech_events = speech_events
         self.continuous_silence = continuous_silence
+        # Also report a 'candidate' as soon as someone starts making sound (see SoundOnset).
+        self.sound_onsets = sound_onsets and speech_events
 
     async def transcribe(self, frames):
         output = asyncio.Queue(maxsize=256)
         active, runners = {}, set()
+        onsets = {}
         serial = 0
 
         async def audio(state):
@@ -118,6 +160,8 @@ class ParticipantEars:
                         raise ProviderError('Invalid participant PCM metadata')
                     if self.is_self(ident) or not any(frame.pcm):
                         continue
+                    if self.sound_onsets and onsets.setdefault(ident, SoundOnset()).feed(frame.timestamp_ms, frame.pcm):
+                        await output.put(SpeechActivity('candidate', frame.timestamp_ms, ident, f'{ident}:sound'))
                     state = active.get(ident)
                     if state and state['accepting'] and frame.timestamp_ms - state['last_ms'] > self.idle_seconds * 1000:
                         state['accepting'] = False

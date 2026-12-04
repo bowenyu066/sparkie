@@ -150,6 +150,7 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_completion_after_ack_interruption_is_not_permanently_muted(self):
         await self.playing()
+        await self.heard()
         await self.activity('started')
         await self.transcript('I am talking to another participant.', 'ordinary')
         await self.activity('stopped')
@@ -169,8 +170,49 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
             notifier.cancel()
             await asyncio.gather(notifier, return_exceptions=True)
 
+    async def heard(self, ms=800):
+        # More of the reply arrives and the bridge acknowledges its first `ms`: the room heard it.
+        for _ in range(4):
+            await self.delta('old', 'old-audio')
+        self.audio.outputs['old-audio'].submitted = 64 * ms
+
+    async def test_a_reply_cut_after_a_fragment_is_asked_again_once(self):
+        await self.playing()  # 0.2 s in flight, nothing acknowledged yet
+        await self.activity('started')
+        await self.transcript('Let us discuss this ourselves.', 'ordinary')
+        await self.activity('stopped')
+        await self.done('old')
+        self.assertEqual(self.creates(), 2)
+        notes = [m['item']['content'][0]['text'] for m in self.sent if m['type'] == 'conversation.item.create'
+                 and m['item']['role'] == 'system' and m['item']['content'][0]['text'].startswith('Reply now')]
+        self.assertIn('explain the plan', notes[-1])
+        await self.created('again')
+        await self.activity('started', 'zoom:10:2')
+        await self.done('again')
+        await self.activity('stopped', 'zoom:10:2')
+        self.assertEqual(self.creates(), 2)  # at most once
+
+    async def test_a_completed_reply_cut_while_still_starting_to_play_is_asked_again(self):
+        await self.playing()
+        await self.agent.handle({'type': 'response.output_audio.done', 'response_id': 'old', 'item_id': 'old-audio'})
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'old', 'status': 'completed'}})
+        self.assertIsNotNone(self.agent.answering)  # still playing: not settled yet
+        await self.activity('started')
+        await self.activity('stopped')
+        self.assertEqual(self.creates(), 2)
+
+    async def test_a_reply_that_ended_early_is_judged_after_playback_not_before(self):
+        await self.playing()
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'old', 'status': 'incomplete'}})
+        self.assertEqual(self.creates(), 1)  # its audio is still to be played: not asked again yet
+        self.assertTrue(self.agent.answering['complete'])
+        await self.activity('started')  # cut before the room heard any of it
+        await self.activity('stopped')
+        self.assertEqual(self.creates(), 2)
+
     async def test_ordinary_barge_in_stops_without_reopening_and_preserves_context_once(self):
         await self.playing()
+        await self.heard()
         await self.activity('started')
         await self.transcript('Let us discuss this ourselves.', 'ordinary')
         await self.activity('stopped')
@@ -265,8 +307,8 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.2)
         self.assertEqual(len(self.bridge.packets), 1)
         self.assertFalse(self.audio.outputs['old-audio'].drained)
-        # A second VAD pulse cannot keep extending the confirmation deadline.
-        await self.activity('candidate', 'zoom:20:noise')
+        # A second VAD pulse from the same participant cannot keep extending the confirmation deadline.
+        await self.activity('candidate', 'zoom:10:noise')
         await asyncio.sleep(.2)
         self.assertFalse(self.audio.paused_for_candidate)
         self.assertTrue(self.audio.outputs['old-audio'].drained)
@@ -276,6 +318,26 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.creates(), 1)
         self.assertFalse(any(m['type'] in ('response.cancel', 'conversation.item.truncate') for m in self.sent))
         self.assertEqual(sum(k == 'zoom_barge_in_false_alarm' for k, _ in self.events), 1)
+
+    async def test_another_participants_onset_gets_its_own_window(self):
+        self.agent.BARGE_IN_CONFIRM_SECONDS = .3
+        await self.playing()
+        await self.activity('candidate')  # a cough
+        await asyncio.sleep(.2)
+        await self.activity('candidate', 'zoom:20:1')  # someone else starts talking
+        await asyncio.sleep(.2)
+        self.assertTrue(self.audio.paused_for_candidate)  # not resumed into their first words
+        await asyncio.sleep(.2)
+        self.assertFalse(self.audio.paused_for_candidate)
+
+    async def test_a_reply_opened_during_an_unconfirmed_onset_is_held_until_it_passes(self):
+        self.agent.BARGE_IN_CONFIRM_SECONDS = .2
+        await self.activity('candidate', 'zoom:20:1')  # nothing is playing yet
+        await self.transcript('Sparkie, explain the plan.', 'first')
+        self.assertEqual(self.creates(), 1)  # generated at once ...
+        self.assertTrue(self.audio.paused_for_candidate)  # ... but held
+        await asyncio.sleep(.3)
+        self.assertFalse(self.audio.paused_for_candidate)
 
     async def test_confirmed_speech_or_explicit_mute_cancels_resume_timer(self):
         for explicit in (False, True):

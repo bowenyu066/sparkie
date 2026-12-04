@@ -14,7 +14,8 @@ from .zoom_config import selected_platform, sdk_path, sdk_present
 
 def doctor():
     checks = {}
-    for name in ["DEEPGRAM_API_KEY", "OPENAI_API_KEY",
+    names = ["OPENAI_API_KEY"] + (["DEEPGRAM_API_KEY"] if os.getenv("SPARKIE_STT") == "deepgram" else [])
+    for name in names + [
                  "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET", "ZOOM_MEETING_ID", "ZOOM_MEETING_PASSWORD"]:
         checks[name] = bool(os.getenv(name))
     try:
@@ -44,7 +45,7 @@ def doctor():
                 pass
     for name, present in checks.items():
         print(f"{'OK     ' if present else 'MISSING'} {name}")
-    backend = os.getenv('SPARKIE_TASK_BACKEND') or 'codex'
+    backend = os.getenv('SPARKIE_TASK_BACKEND') or 'claude'
     checks['TASK_CLI'] = shutil.which(backend) is not None
     print(f"Task backend: {backend}; CLI: {'found' if checks['TASK_CLI'] else 'missing'}")
     print(f"Zoom platform: {target}; host architecture: {platform.machine()}; SDK must match its runtime architecture.")
@@ -73,8 +74,8 @@ def main():
     workspace.add_argument("--host", default="127.0.0.1")
     workspace.add_argument("--port", type=int, default=8790)
     workspace.add_argument("--db", type=Path, default=Path("output/workspace.db"))
-    workspace.add_argument("--worker", choices=["codex", "devin", "demo"],
-                           default=os.getenv("SPARKIE_TASK_BACKEND") or "codex",
+    workspace.add_argument("--worker", choices=["claude", "codex", "devin", "demo"],
+                           default=os.getenv("SPARKIE_TASK_BACKEND") or "claude",
                            help="demo produces simulated artifacts without a model")
     args = parser.parse_args()
     if args.command == "doctor":

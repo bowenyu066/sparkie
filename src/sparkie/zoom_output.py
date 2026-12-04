@@ -66,7 +66,6 @@ class ZoomOutputPolicy:
         self.epoch += 1
         self.chain = self.epoch
         self.generated = False
-        self.manual_next = False
         self.notifications_paused = False
         self.emit('zoom_output_state', muted=False, reason=reason, chain=self.chain,
                   remote_audibility_verified=False)
@@ -74,7 +73,8 @@ class ZoomOutputPolicy:
     def revoke(self, reason, *, pause=True):
         was_open = self.chain is not None
         self.chain = None
-        self.manual_next = False
+        if pause:  # an explicit stop also disarms a pending manual unmute; ordinary endings keep it
+            self.manual_next = False
         self.notifications_paused = pause
         if was_open or reason == 'manual_mute':
             self.emit('zoom_output_state', muted=True, reason=reason, remote_audibility_verified=False)

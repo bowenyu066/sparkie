@@ -34,7 +34,7 @@ async def fake_worker(instruction, transcript):
 class WorkspaceConfigurationTests(unittest.TestCase):
     def test_worker_uses_environment_unless_explicitly_overridden(self):
         from sparkie.cli import main
-        for options, expected in [([], 'devin'), (['--worker', 'codex'], 'codex')]:
+        for options, expected in [([], 'devin'), (['--worker', 'codex'], 'codex'), (['--worker', 'claude'], 'claude')]:
             with self.subTest(options=options), \
                     patch.dict('os.environ', {'SPARKIE_TASK_BACKEND': 'devin'}), \
                     patch('sparkie.cli.load_dotenv'), \

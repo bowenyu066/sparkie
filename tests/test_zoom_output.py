@@ -347,15 +347,68 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.policy.manual_next)
             await self.transcript('Tell me the result', 'next')
             self.assertTrue(self.agent.response_pending)
-            self.assertEqual(job['announcement']['state'], 'offered')
+            # A reply to people does not carry results; it reads them with task_status when asked.
+            self.assertEqual(job['announcement']['state'], 'pending')
             await self.created('notice')
             await self.done('notice')
             self.agent.last_user_stop = 0
-            await asyncio.sleep(.15)
-            self.assertEqual(sum(m['type'] == 'response.create' for m in self.sent), 1)
+            async with asyncio.timeout(1):
+                while job['announcement']['state'] != 'offered': await asyncio.sleep(.01)
+            # Once the reply is over, the unheard result gets its own report.
+            self.assertEqual(sum(m['type'] == 'response.create' for m in self.sent), 2)
         finally:
             notifier.cancel()
             await asyncio.gather(notifier, return_exceptions=True)
+
+    async def tool(self, rid, name, task_id, call='c'):
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': rid,
+                                 'call_id': call, 'name': name, 'arguments': json.dumps({'task_id': task_id})})
+        return json.loads(next(m['item']['output'] for m in reversed(self.sent)
+                               if m['type'] == 'conversation.item.create' and m['item']['type'] == 'function_call_output'))
+
+    async def test_reply_to_people_does_not_carry_results(self):
+        job = self.completed_job()
+        await self.transcript('Hey Sparkie, what is next on the agenda', 'turn')
+        self.assertTrue(self.agent.response_pending)
+        self.assertFalse(any('Delivery context' in json.dumps(m) for m in self.sent))
+        self.assertEqual(job['announcement']['state'], 'pending')
+        await self.created('reply')
+        # A status check during the reply does not count as delivering the findings.
+        result = await self.tool('reply', 'task_status', 'eligible')
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(job['announcement']['state'], 'pending')
+
+    async def test_planner_speech_does_not_carry_results(self):
+        job = self.completed_job()
+        self.policy.open('dispatcher_speech')
+        await self.agent._request_response(unprompted='planner')
+        self.assertFalse(any('Delivery context' in json.dumps(m) for m in self.sent))
+        self.assertEqual(job['announcement']['state'], 'pending')
+
+    async def test_cancelling_a_finished_task_says_so_and_drops_its_announcement(self):
+        job = self.completed_job()
+        await self.transcript('Hey Sparkie, stop that task', 'turn')
+        await self.created('reply')
+        result = await self.tool('reply', 'cancel_task', 'eligible')
+        self.assertEqual(result, {'task_id': 'eligible', 'status': 'completed', 'cancelled': False,
+                                  'note': result['note']})
+        self.assertNotIn('result', result)
+        await self.agent.interrupt()
+        self.assertEqual(job['announcement']['state'], 'offered')  # never reported after the stop request
+        self.assertEqual(self.agent.pending_announcements(), [])
+
+    async def test_direct_mode_cut_stop_confirmation_does_not_revive_the_result(self):
+        job = self.completed_job()
+        self.agent = RealtimeAgent('unused', self.audio, self.center, self.emit)
+        async def send(message): self.sent.append(json.loads(message))
+        self.agent.ws = SimpleNamespace(send=send)
+        await self.agent._request_response()  # direct mode still carries the result in its reply
+        self.assertEqual(job['announcement']['state'], 'offered')
+        await self.created('reply')
+        await self.tool('reply', 'cancel_task', 'eligible')
+        await self.agent.interrupt()
+        self.assertEqual(job['announcement']['state'], 'offered')
+        self.assertEqual(self.agent.pending_announcements(), [])
 
     async def test_unsolicited_provider_cancel_releases_pending_task_notification(self):
         job = self.completed_job()

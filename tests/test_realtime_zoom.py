@@ -417,7 +417,7 @@ class SessionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             read_fd, write_fd = os.pipe()
             os.close(write_fd)
             with os.fdopen(read_fd) as stdin, \
-                 patch.dict(os.environ, {'OPENAI_API_KEY': 'fake', 'DEEPGRAM_API_KEY': 'fake', 'ZOOM_PLATFORM': 'macos'}), \
+                 patch.dict(os.environ, {'OPENAI_API_KEY': 'fake', 'DEEPGRAM_API_KEY': 'fake', 'SPARKIE_STT': 'deepgram', 'ZOOM_PLATFORM': 'macos'}), \
                  patch('sparkie.zoom_audio.ZoomMacAudioMeeting', return_value=meeting), \
                  patch.object(realtime_session, 'RealtimeAgent', Agent), \
                  patch.object(realtime_session, 'DeepgramEars', Ears), \

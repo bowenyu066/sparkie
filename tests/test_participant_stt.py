@@ -64,6 +64,39 @@ class ParticipantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({e.event_id for e in events}), 2)
         self.assertEqual(len(self.received), 2)
 
+    async def test_sound_onset_is_reported_at_once_and_once_per_burst(self):
+        from sparkie.contracts import SpeechActivity
+        router = ParticipantEars(self.factory(), speech_events=True, sound_onsets=True)
+        async def frames():  # 10 ms frames
+            yield frame('zoom:10', 1000, 30)    # quiet room tone
+            for i in range(10):                  # speech, a short dip, more speech: one burst
+                yield frame('zoom:10', 1010 + 10 * i, 3000 if i != 7 else 30)
+            for i in range(6):                   # after a long gap: a new burst
+                yield frame('zoom:10', 2000 + 10 * i, 3000)
+        events = [e async for e in router.transcribe(frames())]
+        onsets = [e for e in events if isinstance(e, SpeechActivity)]
+        self.assertEqual([(e.phase, e.timestamp_ms, e.stream_id) for e in onsets],
+                         [('candidate', 1060, 'zoom:10:sound'), ('candidate', 2050, 'zoom:10:sound')])
+
+    async def test_clicks_with_missing_audio_between_them_are_not_an_onset(self):
+        from sparkie.contracts import SpeechActivity
+        router = ParticipantEars(self.factory(), speech_events=True, sound_onsets=True)
+        async def frames():
+            for start in (1000, 1230):  # two 30 ms clicks, nothing sent in between
+                for i in range(3):
+                    yield frame('zoom:10', start + 10 * i, 3000)
+        events = [e async for e in router.transcribe(frames())]
+        self.assertFalse([e for e in events if isinstance(e, SpeechActivity)])
+
+    async def test_no_onsets_unless_asked(self):
+        from sparkie.contracts import SpeechActivity
+        router = ParticipantEars(self.factory(), speech_events=True)
+        async def frames():
+            for i in range(10):
+                yield frame('zoom:10', 1000 + 20 * i, 3000)
+        events = [e async for e in router.transcribe(frames())]
+        self.assertFalse([e for e in events if isinstance(e, SpeechActivity)])
+
     async def test_silence_and_self_do_not_open_connections(self):
         router = ParticipantEars(self.factory(), is_self=lambda ident: ident == 'zoom:1')
         async def frames():

@@ -65,7 +65,8 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(center.notifications.empty())
             from pathlib import Path
             persisted = json.loads((Path(directory) / 'tasks.json').read_text())
-            self.assertEqual(len(persisted[0]['snapshot']), 75)
+            self.assertNotIn('snapshot', persisted[0], 'tasks.json is rewritten often; it keeps metadata only')
+            self.assertEqual(len(json.loads(Path(persisted[0]['snapshot_file']).read_text())), 75)
             await center.close()
 
     async def test_cancellation_before_worker_starts(self):
@@ -110,6 +111,117 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.tasks = Tasks()
         self.agent = RealtimeAgent('secret', self.audio, self.tasks, lambda kind, **kw: self.events.append(kind))
         self.agent.ws = WS()
+
+    def speech_request(self, verdicts):
+        from sparkie.dispatcher import SpeechRequest
+        outcomes = []
+        request = SpeechRequest('s1', 'i3', 'Hall B seats 300 and is free on Friday.', 'result', 0,
+                                check=lambda: verdicts.pop(0) if len(verdicts) > 1 else verdicts[0],
+                                done=lambda status, reason=None: outcomes.append((status, reason)))
+        return request, outcomes
+
+    async def test_dispatcher_speech_waits_for_its_check_and_a_free_floor(self):
+        request, outcomes = self.speech_request(['wait', None])
+        self.assertTrue(self.agent.queue_speech(request))
+        await self.agent._dispatcher_speech()  # the dispatcher says not yet
+        self.agent.user_speaking = True
+        await self.agent._dispatcher_speech()  # someone is talking
+        self.assertEqual((self.sent, outcomes), ([], []))
+        self.agent.user_speaking = False
+        await self.agent._dispatcher_speech()
+        self.assertEqual([e['type'] for e in self.sent], ['conversation.item.create', 'response.create'])
+        text = self.sent[0]['item']['content'][0]['text']
+        self.assertIn('Hall B seats 300', text)
+        self.assertIn('remain_silent', text)
+        self.assertEqual(self.agent.speech_requests, [])
+        self.assertEqual(outcomes, [])  # reported once the room has heard it
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        # One second of its audio played to the end.
+        import threading
+        from types import SimpleNamespace
+        self.audio.outputs['a1'] = SimpleNamespace(item_id='a1', generated=48000, finished=True,
+                                                   cancelled=threading.Event(), played_ms=lambda now=None: 1000)
+        self.agent.answering['items'].add('a1')
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
+        self.assertEqual(outcomes, [('handed_to_voice', None)])
+
+    async def test_dispatcher_speech_the_voice_chose_not_to_say_is_not_delivered(self):
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
+        self.assertEqual(outcomes, [('not_delivered', 'voice_chose_silence')])
+
+    async def test_planner_speech_cannot_start_work(self):
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
+                                 'call_id': 'c', 'name': 'delegate_task', 'arguments': '{"request": "book it"}'})
+        self.assertEqual(self.tasks.count, 0)
+        self.assertIn('not_allowed', self.sent[-1]['item']['output'])
+
+    async def test_planner_speech_tool_follow_up_gets_no_reminder_to_speak(self):
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
+                                 'call_id': 'c', 'name': 'list_artifacts', 'arguments': '{}'})
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
+        notes = [m['item']['content'][0]['text'] for m in self.sent if m['type'] == 'conversation.item.create'
+                 and m['item'].get('role') == 'system']
+        self.assertFalse([n for n in notes if n.startswith(('Nothing has been said', 'You already said'))])
+
+    async def test_no_unprompted_speech_while_a_sound_onset_awaits_confirmation(self):
+        import time
+        self.agent.candidate_until = time.monotonic() + 5
+        self.assertFalse(self.agent.notification_ready())
+        self.agent.candidate_until = float('-inf')
+        self.assertTrue(self.agent.notification_ready())
+
+    async def test_a_mute_after_the_room_heard_the_message_still_counts_it_as_said(self):
+        import threading
+        from types import SimpleNamespace
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        self.audio.outputs['a1'] = SimpleNamespace(item_id='a1', generated=96000, finished=False,
+                                                   cancelled=threading.Event(), played_ms=lambda now=None: 1500)
+        self.agent.answering['items'].add('a1')
+        self.agent.invalidate_wake()
+        self.assertEqual(outcomes, [('handed_to_voice', None)])
+
+    async def test_dispatcher_speech_gets_its_own_delivery_context(self):
+        self.agent.recovery['old'] = {'item_id': 'old', 'text': 'An interrupted draft.'}
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        notes = [m['item']['content'][0]['text'] for m in self.sent if m['type'] == 'conversation.item.create']
+        self.assertIn('say only what the planner asked you to say', notes[-1])
+        self.assertNotIn('latest human turn', notes[-1])
+
+    async def test_dispatcher_speech_cut_before_the_room_heard_it_goes_back_to_the_dispatcher(self):
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        await self.agent.interrupt()
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'cancelled'}})
+        self.assertEqual(outcomes, [('not_delivered', 'cut_off')])
+
+    async def test_dispatcher_speech_that_fails_its_check_is_dropped_unspoken(self):
+        request, outcomes = self.speech_request(['item_owned_by_person'])
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        self.assertEqual((self.sent, outcomes), ([], [('not_delivered', 'item_owned_by_person')]))
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        self.agent.withdraw_speech('s1')
+        await self.agent._dispatcher_speech()
+        self.assertEqual((self.sent, outcomes), ([], []))
 
     async def test_tool_returns_without_waiting_for_worker_and_continues_once(self):
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
@@ -285,3 +397,31 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'silent', 'status': 'completed'}})
         self.assertEqual([e['type'] for e in self.sent], ['conversation.item.create'])
         self.assertIn('realtime_silent', self.events)
+
+
+class AnnouncementBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_is_bounded_and_results_are_truncated(self):
+        from sparkie import realtime
+        jobs = [{'task_id': f't{n}', 'result': 'x' * 5000 if n == 0 else 'short',
+                 'announcement': {'state': 'pending', 'attempt': 0}} for n in range(5)]
+        agent = realtime.RealtimeAgent.__new__(realtime.RealtimeAgent)
+        agent.recovery, agent.announce_only, agent.pending_offers, agent.output_policy = {}, None, [], None
+        agent.supplied_drafts = {}
+        offered, sent = [], []
+        agent.tasks = type('Tasks', (), {
+            'pending_announcements': lambda self: jobs,
+            'offer_announcements': lambda self, ids: offered.extend(ids) or [{'task_id': i, 'attempt': 1} for i in ids]})()
+        agent.emit = lambda *a, **k: None
+        async def send(event):
+            sent.append(event)
+        agent.send = send
+        await agent.supply_semantics()
+        self.assertEqual(offered, ['t0', 't1', 't2'], 'the rest stay pending for the next turn')
+        text = sent[0]['item']['content'][0]['text']
+        self.assertIn('[truncated; the full result is on the board]', text)
+        self.assertNotIn('x' * 4001, text)
+        offered.clear()
+        agent.announce_only = {'t3'}
+        await agent.supply_semantics()
+        self.assertEqual(offered, ['t3'])
+        self.assertIsNone(agent.announce_only)

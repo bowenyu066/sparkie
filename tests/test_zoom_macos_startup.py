@@ -17,9 +17,10 @@ class NativeStartupTests(unittest.TestCase):
 #import <Foundation/Foundation.h>
 typedef int ZoomSDKAuthError;
 typedef int ZoomSDKError;
-enum { ZoomSDKAuthError_Success = 0, ZoomSDKError_Success = 0, ZoomSDKUserType_WithoutLogin = 0 };
+enum { ZoomSDKAuthError_Success = 0, ZoomSDKError_Success = 0, ZoomSDKError_Failed = 1, ZoomSDKUserType_WithoutLogin = 0 };
 static BOOL autoAudio, muted, noAudio;
-static int configError, joins;
+static BOOL previewShown, noController, noOptions, passwordPrompts;
+static int configError, previewError, joins;
 @interface ZoomSDKAudioSetting : NSObject
 - (int)enableMuteMicJoinVoip:(BOOL)value;
 - (int)enableAutoJoinVoip:(BOOL)value;
@@ -49,15 +50,61 @@ static int configError, joins;
 @end
 @implementation Recorder
 @end
+@interface ZoomSDKMeetingUIController : NSObject
+- (int)isShowVideoPreviewWhenJoinMeeting:(BOOL)value;
+@end
+@implementation ZoomSDKMeetingUIController
+- (int)isShowVideoPreviewWhenJoinMeeting:(BOOL)value { previewShown = value; return previewError; }
+@end
+@interface ZoomSDKMeetingConfiguration : NSObject
+@property BOOL disableInputPasswordWindow;
+@property BOOL disablePopupWrongPasswordWindow;
+@end
+@implementation ZoomSDKMeetingConfiguration
+- (void)setDisableInputPasswordWindow:(BOOL)value { _disableInputPasswordWindow = value; passwordPrompts = !value; }
+@end
+static ZoomSDKMeetingConfiguration *sharedOptions;
+@protocol ZoomSDKMeetingActionControllerDelegate
+@end
+static id actionDelegate;
+@interface ZoomSDKMeetingActionController : NSObject
+@property id delegate;
+@end
+@implementation ZoomSDKMeetingActionController
+- (void)setDelegate:(id)value { actionDelegate = value; }
+@end
+typedef int JoinMeetingReqInfoType;
+enum { JoinMeetingReqInfoType_None = 0 };
+static BOOL helperCancelled;
+@interface ZoomSDKJoinMeetingHelper : NSObject
+- (JoinMeetingReqInfoType)getReqInfoType;
+- (int)cancel;
+@end
+@implementation ZoomSDKJoinMeetingHelper
+- (JoinMeetingReqInfoType)getReqInfoType { return 2; }
+- (int)cancel { helperCancelled = YES; return 0; }
+@end
 @interface ZoomSDKMeetingService : NSObject
 @property id delegate;
+- (ZoomSDKMeetingConfiguration *)getMeetingConfiguration;
+- (ZoomSDKMeetingActionController *)getMeetingActionController;
 - (Recorder *)getRecordController;
+- (ZoomSDKMeetingUIController *)getMeetingUIController;
 - (int)joinMeeting:(ZoomSDKJoinMeetingElements *)join;
 @end
 @implementation ZoomSDKMeetingService
 - (Recorder *)getRecordController { return [Recorder new]; }
+- (ZoomSDKMeetingUIController *)getMeetingUIController { return noController ? nil : [ZoomSDKMeetingUIController new]; }
+- (ZoomSDKMeetingConfiguration *)getMeetingConfiguration { return noOptions ? nil : sharedOptions; }
+- (ZoomSDKMeetingActionController *)getMeetingActionController { return [ZoomSDKMeetingActionController new]; }
 - (int)joinMeeting:(ZoomSDKJoinMeetingElements *)join {
     joins++; noAudio = join.isNoAudio;
+    // Nobody is present to press Join on the SDK's preview window.
+    if (previewShown) _Exit(15);
+    // Nobody is present to answer a passcode dialog either.
+    if (passwordPrompts || !sharedOptions.disablePopupWrongPasswordWindow) _Exit(16);
+    // A passcode request must reach the receiver, or the join waits forever.
+    if (actionDelegate == nil) _Exit(17);
     if (!muted || !join.isNoVideo || join.meetingNumber != 123456789) _Exit(10);
     return 0;
 }
@@ -77,6 +124,7 @@ static int configError, joins;
 @property BOOL voice;
 @property int exitCode;
 @property BOOL stopped;
+@property BOOL stopping;
 - (void)shutdown;
 @end
 @implementation Receiver
@@ -85,14 +133,17 @@ static int configError, joins;
 @end
 int main() {
     @autoreleasepool {
-        for (int mode = 0; mode < 3; mode++) {
+        for (int mode = 0; mode < 6; mode++) {
             Receiver *receiver = [Receiver new];
             receiver.voice = mode != 1;
             receiver.config = @{ @"token": @"synthetic", @"meeting_number": @"123456789",
                                  @"meeting_password": @"synthetic", @"display_name": @"Sparkie" };
-            joins = 0; configError = mode == 2 ? 8 : 0;
+            joins = 0; previewShown = YES; passwordPrompts = YES; actionDelegate = nil;
+            sharedOptions = [ZoomSDKMeetingConfiguration new];
+            noController = mode == 4; noOptions = mode == 5;
+            configError = mode == 2 ? 8 : 0; previewError = mode == 3 ? 8 : 0;
             [receiver onZoomSDKAuthReturn:0];
-            if (mode == 2) {
+            if (mode >= 2) {
                 if (joins || !receiver.stopped || receiver.exitCode != 1) return 11;
             } else {
                 if (joins != 1 || receiver.stopped) return 12;
@@ -103,6 +154,10 @@ int main() {
                 if (mode == 1 && (!autoAudio || noAudio)) return 14;
             }
         }
+        // A wrong passcode is cancelled and stops the receiver instead of waiting.
+        Receiver *receiver = [Receiver new];
+        [receiver onJoinMeetingResponse:[ZoomSDKJoinMeetingHelper new]];
+        if (!helperCancelled || !receiver.stopped || receiver.exitCode != 1) return 18;
     }
     return 0;
 }

@@ -327,3 +327,75 @@ Validate sharing and audio on a second participant device; local bridge tests an
 macOS Zoom Realtime starts or reuses the local workspace backend and frontend before joining unless SPARKIE_ZOOM_AUTO_WORKSPACE=0. It invokes sparkie.cli for the backend and the installed Vite frontend. Healthy services survive meeting exit; startup failures disable automatic sharing for the session but allow voice to continue.
 
 The total join budget defaults to 600 seconds, configurable through SPARKIE_ZOOM_JOIN_TIMEOUT_SECONDS as a positive finite number. It covers SDK startup, host/admission waiting and audio readiness. Bridge reads retain the join budget until join completes, even after early audio-ready packets; the normal 10-second read timeout applies afterwards. Meeting duration starts at audio readiness. The native 60-second authentication callback deadline remains separate and cannot expire after successful authentication.
+
+## Background dispatcher (shadow and work modes)
+
+`SPARKIE_DISPATCHER=shadow` runs the background dispatcher beside the current agent. It reads every
+final human transcript line (with the speaker name) and every `assistant_transcript`, numbered in
+arrival order, and keeps an item list of needs Sparkie may act on in `items.json` in the session
+directory. In shadow mode it can only open, update and close items; any request to start work or
+to speak is refused and logged as `dispatcher_action_refused`, so the meeting hears no difference.
+
+- The model proposes actions as JSON; `ItemList` validates each one, assigns item ids (`i1`, `i2`, ...)
+  and persists it. A rejected action is logged as `item_action_rejected` with a fixed reason code.
+- Calls are never cancelled for new lines. Lines that arrive during a call are read together on the
+  next call. A failed call or an unsaved action leaves the read cursor where it was.
+- Backends reuse a CLI login and give the model no tools. `SPARKIE_DISPATCHER_BACKEND` is `claude`
+  (default: one persistent `claude -p` stream-json session that receives only unseen lines) or
+  `codex` (one stateless `codex exec` per call). `SPARKIE_DISPATCHER_MODEL`, `_EFFORT` and
+  `_TIMEOUT` (seconds, default 90) are optional. Exported API keys are removed from the child
+  environment.
+- On shutdown the dispatcher may read the last lines for up to `SPARKIE_DISPATCHER_DRAIN_SECONDS`
+  (default 5), but only inside a seven-second shutdown budget. Its summary is written to `run.json`.
+- A bad setting turns the dispatcher off (`dispatcher_config_failed`) instead of stopping the meeting.
+  Dispatcher and item events go to `events.jsonl` only, never to the stdout event pipe.
+- `python -m sparkie.dispatcher_replay <events.jsonl | session dir | script.jsonl> --speed N`
+  replays a meeting offline and reports call latency and read lag (see `eval/meetings/README.md`).
+
+### Work mode
+
+`SPARKIE_DISPATCHER=work` also lets the dispatcher run background workers through the task center
+and ask Sparkie's voice to speak. The model names items, never task ids; code starts, revises and
+cancels the workers and links each one to its item.
+
+- **One owner per request.** A request addressed to Sparkie is started only by the voice: in work
+  mode `delegate_task` and `update_task` go through `VoiceTasks`, which starts the worker and opens an
+  `asked` item owned by Sparkie for it. The dispatcher may revise or cancel that worker but never
+  starts one for an `asked` item (`voice_owns_requests`). It starts workers only for noticed items.
+- **Access in the runtime, not the brief.** A dispatcher worker gets full access only when the room's
+  latest answer to an offer from Sparkie (`said` with `"offer": true`) is accepted; otherwise it gets
+  research access: the CLI runs in `dontAsk` mode with `Read,Glob,Grep,WebSearch,WebFetch,Write,Edit`,
+  no shell and no MCP; it may read anywhere but write only inside its own task folder
+  (`--allowedTools 'Edit(/<folder>/**)'`), and a document it declares is published only from that
+  folder. Revisions to a full-access worker are refused once that yes is withdrawn.
+- **Decisions are checked against what the model saw.** Actions may only name item ids shown in that
+  call, and they apply at once; lines that arrived meanwhile are read by the next call, which can
+  revise or cancel the worker. A revision, cancel or drop is refused if the brief changed since
+  (`stale_revision`).
+- **Results.** Dispatcher-started results are not announced automatically; the dispatcher decides
+  whether to say them (below). Voice-started results are announced as before. Every finished worker
+  wakes the dispatcher, which sees the result under the item's `task`. Dropping an item stops its worker.
+- **Speaking.** `{"action": "speak", "item", "kind": result|offer|question|info, "message"}` asks the
+  voice to say something unprompted. Code checks it twice. When the model asks: no line arrived
+  during the call (`not_caught_up`), the item is not dropped, not owned by a person, not a direct
+  request (the voice reports those), not a declined offer again, not words already said, only one
+  request waiting (`speech_pending`; a newer one for the same item replaces it), and at least
+  20 s since the last unprompted speech (`too_soon`). Right before the voice talks: the same item
+  checks, the dispatcher has read every line and is not mid-call (else it waits), and the request is
+  under 60 s old. The voice then speaks only when no wake decision is pending, nobody is talking,
+  0.75 s of quiet has passed, it is not muted, and no direct-request result is waiting. It words the
+  message itself and may stay silent if the moment has passed. The item shows the outcome under
+  `speech`; an undelivered request wakes the dispatcher.
+- **Shutdown.** Worker actions stop as soon as the meeting ends, before the task center closes.
+- Replays have no live voice, so a scripted Sparkie line may carry `"handoff": {"request", "title"}`;
+  `--mode work` uses dry workers by default (`--worker claude` runs real ones) and a stand-in voice that
+  says a speak request word for word after 0.75 s of quiet.
+
+### Speech to text
+
+`SPARKIE_STT=openai` (default) transcribes with an OpenAI Realtime transcription session
+(`OPENAI_STT_MODEL`, default `gpt-4o-mini-transcribe`, server VAD ending each utterance after 500 ms
+of silence); `SPARKIE_STT=deepgram` keeps the Deepgram path and needs `DEEPGRAM_API_KEY`. In Zoom each
+speaking participant gets their own session. This model sends text only after an utterance ends, so
+the VAD's speech start stands in for the text-confirmed start Deepgram gave: barge-in reacts to
+sustained sound from a participant, not to recognized words.

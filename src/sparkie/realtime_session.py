@@ -20,10 +20,23 @@ from .realtime_audio import RealtimeLocalAudio
 from .browser_audio import BrowserAudio
 from .task_center import TranscriptLedger, TaskCenter
 from .task_workers import configured_task_worker
+from .dispatcher_backends import configured_dispatcher
 from .event_output import EventOutput
 from .semantic_turns import SEMANTIC_EAGERNESS, SemanticTurnEars
 from .workspace_services import WorkspaceServices
 
+
+SHADOW_EVENT_PREFIXES = ('dispatcher_', 'item_')
+SHUTDOWN_BUDGET_SECONDS = 7.0
+
+
+
+def wake_router_config(wake_router, context_entries):
+    """Fields of the startup event that says which wake check this session uses."""
+    if wake_router is None:
+        return {'mode': 'rules', 'model': None, 'context_entries': 0, 'timeout_seconds': None, 'attempts': None}
+    return {'mode': wake_router.mode, 'model': wake_router.model, 'context_entries': context_entries,
+            'timeout_seconds': wake_router.timeout, 'attempts': getattr(wake_router, 'attempts', 1)}
 
 async def share_workspace(meeting, workspace, emit):
     if not workspace.enabled or not workspace.workspace_id:
@@ -43,7 +56,12 @@ async def share_workspace(meeting, workspace, emit):
 
 async def run(args):
     os.umask(0o077)
-    missing = [name for name in ('OPENAI_API_KEY', 'DEEPGRAM_API_KEY') if not os.getenv(name)]
+    stt = os.getenv('SPARKIE_STT') or 'openai'
+    if stt not in ('openai', 'deepgram'):
+        print(json.dumps({'type': 'configuration_error', 'invalid': 'SPARKIE_STT must be openai or deepgram'}), flush=True)
+        return 1
+    missing = [name for name in ('OPENAI_API_KEY',) + (('DEEPGRAM_API_KEY',) if stt == 'deepgram' else ())
+               if not os.getenv(name)]
     if missing:
         print(json.dumps({'type': 'configuration_error', 'missing': missing}), flush=True)
         return 1
@@ -53,6 +71,8 @@ async def run(args):
     log = (directory / 'events.jsonl').open('a')
     started = time.monotonic()
     agent = None
+    dispatcher = None
+    log_write_failures = [0]
     transport_name = getattr(args, 'transport', 'local')
     def emit(kind, **fields):
         if kind == 'realtime_audio_started' and agent and agent.last_speech_end is not None and audio.audio_origin is not None:
@@ -64,21 +84,34 @@ async def run(args):
             if kind == 'assistant_transcript' and event.get('text'):
                 asyncio.get_running_loop().create_task(
                     workspace.utterance(event['text'], 'sparkie', 'bot'))
+                if dispatcher is not None:
+                    dispatcher.sparkie_line(event['text'], source_id=fields.get('item_id'))
         elif kind == 'human_turn_committed':
             ledger.append({**event, 'event_id': 'control:' + fields['turn_id']})
+            if dispatcher is not None and event.get('text'):
+                dispatcher.human_line(fields.get('speaker') or 'Participant', fields['text'],
+                                      source_id='control:' + fields['turn_id'])
             if event.get('text'):
                 asyncio.get_running_loop().create_task(
                     workspace.utterance(fields['text'], fields.get('source') or 'human', 'human'))
         elif kind == 'background_task':
             asyncio.get_running_loop().create_task(workspace.task_update(fields))
+            if dispatcher is not None:
+                dispatcher.task_changed(fields)
             # Media belongs on the workspace channel, never the voice/audio pipe.
             if fields.get('artifact'):
                 event['artifact'] = {k: v for k, v in fields['artifact'].items() if k != 'content'}
         line = json.dumps(event, ensure_ascii=False)
         if kind not in ('audio_level', 'audio_output', 'audio_clear', 'transcript_partial'):
-            log.write(line + '\n')
-            log.flush()
-        console.publish(line)
+            try:
+                log.write(line + '\n')
+                log.flush()
+            except (OSError, ValueError):
+                # A full disk must not stop task results or speech from reaching the meeting.
+                log_write_failures[0] += 1
+        # Shadow dispatcher telemetry stays in events.jsonl; in browser mode stdout is the media pipe.
+        if not kind.startswith(SHADOW_EVENT_PREFIXES):
+            console.publish(line)
     browser_transport = transport_name == 'browser'
     if transport_name == 'zoom':
         from .realtime_zoom_audio import RealtimeZoomAudio
@@ -106,26 +139,68 @@ async def run(args):
         # EventOutput is initialized below before any asynchronous session work.
         output_policy = ZoomOutputPolicy(audio, lambda *a, **k: None)
         router_mode = os.getenv('SPARKIE_WAKE_ROUTER') or 'rules'
-        if router_mode == 'devin':
+        if router_mode == 'openrouter':
+            from .wake_router import OpenRouterWakeRouter
+            wake_router = OpenRouterWakeRouter(os.getenv('OPENROUTER_API_KEY'),
+                                               model=os.getenv('SPARKIE_WAKE_MODEL') or 'openai/gpt-6-luna')
+        elif router_mode == 'devin':
             from .wake_router import DevinWakeRouter
             wake_router = DevinWakeRouter(model=os.getenv('SPARKIE_WAKE_MODEL') or 'gemini-3-5-flash-minimal')
         elif router_mode != 'rules':
-            raise ValueError('SPARKIE_WAKE_ROUTER must be rules or devin')
+            raise ValueError('SPARKIE_WAKE_ROUTER must be rules, openrouter or devin')
+    # SPARKIE_DISPATCHER=shadow runs the background dispatcher beside the current agent and only
+    # keeps the item list (items.json); work also lets it start workers. The meeting hears no difference,
+    # and a bad shadow setting turns the dispatcher off instead of stopping the meeting.
+    dispatcher_config_error = None
+    try:
+        dispatcher = configured_dispatcher(directory, emit, tasks=center)
+    except ValueError as exc:
+        dispatcher_config_error = str(exc)
     # Mirror the session into a meeting workspace when the server is reachable;
     # every client failure degrades to a no-op so the meeting is unaffected.
     from .workspace_client import WorkspaceClient
     workspace = WorkspaceClient(os.getenv('SPARKIE_WORKSPACE_SERVER') or '127.0.0.1:8790')
-    agent = RealtimeAgent(os.environ['OPENAI_API_KEY'], audio, center, emit,
+    voice_tasks = center
+    if dispatcher is not None and dispatcher.mode == 'work':
+        # Work mode: the voice's hand-offs become items with workers, owned by the dispatcher.
+        from .dispatcher import VoiceTasks
+        voice_tasks = VoiceTasks(center, dispatcher)
+    agent = RealtimeAgent(os.environ['OPENAI_API_KEY'], audio, voice_tasks, emit,
                           model=os.getenv('OPENAI_REALTIME_MODEL') or 'gpt-realtime-2.1',
                           output_policy=output_policy, wake_router=wake_router, workspace=workspace)
+    if dispatcher is not None and dispatcher.mode == 'work':
+        dispatcher.voice = agent  # the dispatcher may ask the voice to speak (dispatcher.speak)
     dg_ready = asyncio.Event()
-    ears = DeepgramEars(os.environ['DEEPGRAM_API_KEY'], session_id, rate=24000,
-                        model=os.getenv('DEEPGRAM_MODEL') or 'nova-3',
-                        language=args.language, on_ready=dg_ready.set,
-                        on_partial=lambda text: emit('transcript_partial', text=text))
+    stt_model = (os.getenv('OPENAI_STT_MODEL') or 'gpt-4o-mini-transcribe') if stt == 'openai' else (
+        os.getenv('DEEPGRAM_MODEL') or 'nova-3')
+    if stt == 'openai':
+        from .openai_stt import OpenAIEars
+        ears = OpenAIEars(os.environ['OPENAI_API_KEY'], session_id, rate=24000, model=stt_model,
+                          language=args.language, on_ready=dg_ready.set,
+                          on_partial=lambda text: emit('transcript_partial', text=text))
+    else:
+        ears = DeepgramEars(os.environ['DEEPGRAM_API_KEY'], session_id, rate=24000,
+                            model=stt_model, language=args.language, on_ready=dg_ready.set,
+                            on_partial=lambda text: emit('transcript_partial', text=text))
     participant_stt = getattr(audio, 'participant_transcription', False)
-    turn_detection = 'deepgram'
-    if participant_stt:
+    turn_detection = 'openai_server_vad' if stt == 'openai' else 'deepgram'
+    if participant_stt and stt == 'openai':
+        from .participant_stt import ParticipantEars
+        # One OpenAI transcription session per speaking participant; its server VAD ends each turn
+        # and needs paced silence to do so, hence continuous_silence and a long idle window.
+        ears = ParticipantEars(
+            lambda: OpenAIEars(os.environ['OPENAI_API_KEY'], session_id, rate=32000, model=stt_model,
+                               language=args.language, names=lambda: [
+                                   user.get('name') for ident, user in audio.meeting.participants.items()
+                                   if not audio.meeting.is_self(ident)]),  # who is in the meeting now
+            speaker_name=audio.meeting.speaker_name, is_self=audio.meeting.is_self,
+            max_streams=int(os.getenv('SPARKIE_ZOOM_MAX_STT_STREAMS') or '32'), on_event=emit,
+            speech_events=True, continuous_silence=True, idle_seconds=15, sound_onsets=True)
+        ears.on_ready = dg_ready.set
+        # Sound onsets pause Sparkie at once; this service confirms speech 0.4-0.6 s after it starts,
+        # so wait that long before resuming on a false alarm.
+        agent.BARGE_IN_CONFIRM_SECONDS = .9
+    elif participant_stt:
         from .participant_stt import ParticipantEars
         model = os.getenv('DEEPGRAM_MODEL') or 'nova-3'
         turn_detection = os.getenv('SPARKIE_TURN_DETECTION') or 'semantic_vad'
@@ -170,6 +245,8 @@ async def run(args):
                     continue
                 ledger.append(record)
                 emit('transcript', **asdict(record))
+                if dispatcher is not None and record.is_final:
+                    dispatcher.human_line(record.speaker, record.text, source_id=record.event_id)
                 if output_policy is not None:
                     handling_transcript = True
                     await agent.human_transcript(asdict(record))
@@ -188,12 +265,12 @@ async def run(args):
                     stop.set()
                     raise
             record = {'type': 'coverage_gap',
-                      'reason': 'semantic_turn_unavailable' if turn_detection == 'semantic_vad' else 'deepgram_unavailable',
+                      'reason': 'semantic_turn_unavailable' if turn_detection == 'semantic_vad' else ('deepgram_unavailable' if stt == 'deepgram' else 'openai_stt_unavailable'),
                       'timestamp_ms': round(audio.captured_samples / 24)}
             ledger.append(record)
             details = failure_details(exc)
             if details['provider'] == 'unknown':
-                details['provider'] = 'semantic_turn' if turn_detection == 'semantic_vad' else 'deepgram'
+                details['provider'] = 'semantic_turn' if turn_detection == 'semantic_vad' else stt
             emit('transcript_degraded', **details, record=record)
             dg_ready.set()
         finally:
@@ -266,10 +343,8 @@ async def run(args):
     if output_policy is not None:
         output_policy.emit = emit
         emit('zoom_output_state', muted=True, reason='startup', remote_audibility_verified=False)
-        emit('zoom_wake_router_config', mode='devin' if wake_router else 'rules',
-             model=wake_router.model if wake_router else None,
-             context_entries=agent.wake_context.maxlen if wake_router else 0,
-             timeout_seconds=wake_router.timeout if wake_router else None)
+        emit('zoom_wake_router_config', **wake_router_config(
+            wake_router, agent.wake_context.maxlen if wake_router else 0))
     try:
         if (transport_name == 'zoom' and hasattr(getattr(audio, 'meeting', None), 'share_screen')
                 and os.getenv('SPARKIE_ZOOM_AUTO_WORKSPACE', '1') != '0'):
@@ -296,9 +371,14 @@ async def run(args):
                 else None)
             emit('workspace_linked', workspace_id=workspace.workspace_id, external_id=external)
         emit('session_created', session_id=session_id, output=str(directory), model=agent.model, transport=transport_name)
-        emit('task_backend_config', backend=worker.backend, model=worker.model)
+        emit('task_backend_config', backend=worker.backend, model=worker.model, max_parallel=center.max_parallel)
         center.start()
-        emit('transcription_config', provider='deepgram', model=os.getenv('DEEPGRAM_MODEL') or 'nova-3',
+        if dispatcher_config_error is not None:
+            emit('dispatcher_config_failed', error=dispatcher_config_error)
+        if dispatcher is not None:
+            emit('dispatcher_config', **dispatcher.summary())
+            dispatcher.start()
+        emit('transcription_config', provider=stt, model=stt_model,
              language=args.language, sample_rate=32000 if participant_stt else 24000,
              input_mode='per_participant' if participant_stt else 'mixed',
              foreground_input='participant_final_text' if participant_stt else 'mixed_audio',
@@ -323,7 +403,7 @@ async def run(args):
         if readiness not in done:
             raise ProviderError('provider_startup_timeout')
         if dg_active:
-            emit('transcript_ready', provider='deepgram',
+            emit('transcript_ready', provider=stt,
                  readiness='router' if participant_stt else 'provider_connection')
         joining = asyncio.create_task(audio.join())
         running.append(joining)
@@ -355,6 +435,9 @@ async def run(args):
         notifier = asyncio.create_task(agent.notify_tasks())
         running.extend([capturer, sender, control, notifier])
         done, _ = await asyncio.wait([rt, capturer, sender, stopper, notifier], return_when=asyncio.FIRST_COMPLETED)
+        if dispatcher is not None:
+            # The meeting is over for new work; the flush below may still feed it final lines.
+            dispatcher.stop_work()
         for task in done:
             task.result()
         if dg.done():
@@ -384,8 +467,12 @@ async def run(args):
         ledger.append({'type': 'coverage_gap', 'reason': 'session_failed'})
         emit('session_failed', **failure)
     finally:
+        shutdown_started = time.monotonic()
         for task in running:
             task.cancel()
+        if dispatcher is not None:
+            # No new workers once shutdown starts; the dispatcher may still read the last lines.
+            dispatcher.stop_work()
         # Persist task cancellation before waiting for provider socket cleanup.
         # The web supervisor may terminate an unresponsive process after ten seconds.
         await center.close()
@@ -395,6 +482,16 @@ async def run(args):
         except Exception as exc:
             reason = 'failed'
             emit('audio_cleanup_failed', error_type=type(exc).__name__)
+        dispatcher_summary = None
+        if dispatcher is not None:
+            # After leaving the meeting, the dispatcher may read the last lines, but only inside one
+            # shutdown budget, so the report is written before the supervisor's ten-second kill.
+            remaining = SHUTDOWN_BUDGET_SECONDS - (time.monotonic() - shutdown_started)
+            try:
+                await dispatcher.close(drain_seconds=max(0.0, min(dispatcher.drain_seconds, remaining)))
+            except Exception as exc:
+                emit('dispatcher_close_failed', error_type=type(exc).__name__)
+            dispatcher_summary = dispatcher.summary()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
         report = {'session_id': session_id, 'exit_reason': reason, 'transport': transport_name,
@@ -405,6 +502,8 @@ async def run(args):
                                        key=lambda r: (r.get('timestamp_ms', 0), r.get('event_id', '')))}
         if failure is not None:
             report['failure'] = failure
+        if dispatcher_summary is not None:
+            report['dispatcher'] = dispatcher_summary
         try:
             emit('session_stopped', **report)
             await workspace.end_meeting()

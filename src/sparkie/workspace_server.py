@@ -152,8 +152,12 @@ async def workspace_session(args):
     store = WorkspaceStore(args.db)
     bus = EventBus()
     worker = None
-    if args.worker in ("codex", "devin"):
-        if args.worker == "devin":
+    if args.worker in ("claude", "codex", "devin"):
+        if args.worker == "claude":
+            from .claude_worker import ClaudeTaskWorker
+            worker = ClaudeTaskWorker(model=os.getenv("CLAUDE_MODEL") or None,
+                                      effort=os.getenv("CLAUDE_EFFORT") or None, workspace=Path.cwd())
+        elif args.worker == "devin":
             from .devin_acp import DevinTaskWorker
             worker = DevinTaskWorker(model=os.getenv("DEVIN_MODEL") or "swe-1-6-fast")
         else:

@@ -437,6 +437,22 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     ZoomSDKMeetingService *meeting = [[ZoomSDK sharedSDK] getMeetingService];
     meeting.delegate = self;
     meeting.getRecordController.delegate = self;
+    // The default UI otherwise stops at a "Join" preview window that nobody
+    // is there to click when the meeting has no waiting room.
+    // A nil controller would make the setter return 0, so treat it as a failure.
+    ZoomSDKMeetingUIController *ui = [meeting getMeetingUIController];
+    ZoomSDKError preview = ui ? [ui isShowVideoPreviewWhenJoinMeeting:NO] : ZoomSDKError_Failed;
+    printf("JOIN_PREVIEW_OFF result=%d\n", preview);
+    if (preview != ZoomSDKError_Success) { self.exitCode = 1; [self shutdown]; return; }
+    // A wrong or missing passcode must end the join, not wait at a password dialog.
+    ZoomSDKMeetingConfiguration *options = [meeting getMeetingConfiguration];
+    printf("PASSCODE_PROMPTS_OFF result=%d\n", options ? ZoomSDKError_Success : ZoomSDKError_Failed);
+    if (!options) { self.exitCode = 1; [self shutdown]; return; }
+    options.disableInputPasswordWindow = YES;
+    options.disablePopupWrongPasswordWindow = YES;
+    // With the dialogs off, the SDK reports a needed passcode only to this delegate.
+    // Only onJoinMeetingResponse: is implemented, so conformance is not declared.
+    [meeting getMeetingActionController].delegate = (id<ZoomSDKMeetingActionControllerDelegate>)self;
     ZoomSDKJoinMeetingElements *join = [ZoomSDKJoinMeetingElements new];
     join.userType = ZoomSDKUserType_WithoutLogin;
     join.meetingNumber = [self.config[@"meeting_number"] longLongValue];
@@ -448,6 +464,14 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     printf("JOIN_REQUEST result=%d\n", joined);
     self.config = @{};
     if (joined != ZoomSDKError_Success) { self.exitCode = 1; [self shutdown]; }
+}
+- (void)onJoinMeetingResponse:(ZoomSDKJoinMeetingHelper *)helper {
+    // The SDK wants a passcode, screen name or preview confirmation that nobody can give.
+    int type = helper ? (int)[helper getReqInfoType] : 0;
+    printf("JOIN_INFO_REQUIRED type=%d\n", type);
+    if (self.stopping || type == JoinMeetingReqInfoType_None) return;
+    [helper cancel];
+    self.exitCode = 1; [self shutdown];
 }
 - (void)onZoomAuthIdentityExpired {
     printf("SDK_AUTH_EXPIRED restart_required=1\n"); self.exitCode = 1; [self shutdown];

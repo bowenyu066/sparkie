@@ -9,7 +9,7 @@ STATES = {0: 'idle', 1: 'connecting', 2: 'waiting_for_host', 3: 'in_meeting',
           4: 'disconnecting', 5: 'reconnecting', 6: 'failed', 7: 'ended',
           8: 'audio_ready', 9: 'other_meeting_in_progress', 10: 'waiting_room'}
 HINTS = {
-    'connecting': 'Zoom has not reached admission. Check host meeting availability, local network/VPN and native audio-device startup; no SDK cause was reported.',
+    'connecting': 'Zoom has not reached admission. Check whether Sparkie is in the waiting room (the SDK reports it as connecting), the meeting passcode, host meeting availability, local network/VPN and native audio-device startup; no SDK cause was reported.',
     'waiting_for_host': 'Ask the host to start the configured meeting.',
     'waiting_room': 'Ask the host to admit Sparkie from the waiting room.',
     'in_meeting': 'Check computer audio, recording permission and virtual microphone readiness.',
@@ -48,6 +48,13 @@ class NativeJoinProgress:
             if self.result != 0:
                 self.failure = 'audio_join_config_failed'
             return True
+        match = re.fullmatch(rb'JOIN_INFO_REQUIRED type=([0-9]{1,5})', line)
+        if match:
+            # macOS JoinMeetingReqInfoType: 1 passcode needed, 2 passcode wrong.
+            self.stage, self.result = 'JOIN_INFO_REQUIRED', int(match[1])
+            if self.result:  # 0 is "none"; the receiver keeps joining.
+                self.failure = 'meeting_passcode_rejected' if self.result in (1, 2) else 'join_info_required'
+            return True
         match = re.fullmatch(rb'MEETING_STATUS state=([0-9]{1,5}) error=([0-9]{1,5}) reason=([0-9]{1,5})', line)
         if match:
             values = tuple(map(int, match.groups()))
@@ -57,12 +64,14 @@ class NativeJoinProgress:
             if self.state in (6, 7):
                 self.failure = 'meeting_failed' if self.state == 6 else 'meeting_ended_before_audio'
             return True
-        match = re.fullmatch(rb'(SDK_INIT|SDK_AUTH_REQUEST|SDK_AUTH_RESULT|MUTE_ON_JOIN|JOIN_REQUEST|AUDIO_SOURCE_SET|AUDIO_SOURCE_HELPER|JOIN_VOIP) result=(-?[0-9]{1,5})', line)
+        match = re.fullmatch(rb'(SDK_INIT|SDK_AUTH_REQUEST|SDK_AUTH_RESULT|MUTE_ON_JOIN|JOIN_PREVIEW_OFF|PASSCODE_PROMPTS_OFF|JOIN_REQUEST|AUDIO_SOURCE_SET|AUDIO_SOURCE_HELPER|JOIN_VOIP) result=(-?[0-9]{1,5})', line)
         if match:
             self.stage, self.result = match[1].decode(), int(match[2])
             if self.result != 0:
                 self.failure = {'SDK_INIT': 'sdk_init_failed', 'SDK_AUTH_REQUEST': 'sdk_auth_failed',
                                 'SDK_AUTH_RESULT': 'sdk_auth_failed', 'MUTE_ON_JOIN': 'mute_on_join_failed',
+                                'JOIN_PREVIEW_OFF': 'join_preview_config_failed',
+                                'PASSCODE_PROMPTS_OFF': 'join_preview_config_failed',
                                 'JOIN_REQUEST': 'join_request_failed',
                                 'AUDIO_SOURCE_SET': 'audio_source_failed',
                                 'AUDIO_SOURCE_HELPER': 'audio_source_failed',

@@ -1,4 +1,4 @@
-"""Dedicated, tool-free Devin ACP classifier for optional Zoom wake routing."""
+"""Semantic wake routing for Zoom: a direct OpenRouter call (default) or the older tool-free Devin process."""
 import asyncio
 import json
 import os
@@ -33,6 +33,8 @@ class WakeRouterError(RuntimeError):
 
 
 class DevinWakeRouter:
+    mode = 'devin'
+
     def __init__(self, model='gemini-3-5-flash-minimal', timeout=2.5,
                  process_factory=asyncio.create_subprocess_exec):
         self.model, self.timeout = model, timeout
@@ -185,3 +187,134 @@ class DevinWakeRouter:
     async def close(self):
         self.closed = True
         await self._reset()
+
+
+OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
+RETRYABLE_STATUS = (408, 409, 425, 429, 500, 502, 503, 504)
+
+
+class OpenRouterWakeRouter:
+    """The wake check as one direct OpenRouter call to a fast model.
+
+    Measured on 14 labelled turns (2026-12-02): openai/gpt-6-luna was right on all of them with a
+    median of 0.6 s. A failed attempt is retried at once and a slow one is hedged by a new attempt while it keeps
+    running (the first answer wins), up to `attempts` in all within attempts * attempt_timeout; a key
+    the service refuses is not retried. Persistent failure raises WakeRouterError with a fixed
+    code, and the caller falls back to the local rules for that turn.
+    """
+
+    mode = 'openrouter'
+    MAX_ATTEMPTS, MAX_ATTEMPT_TIMEOUT = 3, 1.5  # at most about 4.5 s before the local rules take over
+
+    def __init__(self, api_key, model='openai/gpt-6-luna', attempts=3, attempt_timeout=1.5, transport=None):
+        if not api_key:
+            raise ValueError('OPENROUTER_API_KEY is required for SPARKIE_WAKE_ROUTER=openrouter')
+        if not (isinstance(attempts, int) and 1 <= attempts <= self.MAX_ATTEMPTS):
+            raise ValueError(f'wake router attempts must be between 1 and {self.MAX_ATTEMPTS}')
+        if not 0 < attempt_timeout <= self.MAX_ATTEMPT_TIMEOUT:
+            raise ValueError(f'wake router attempt timeout must be in (0, {self.MAX_ATTEMPT_TIMEOUT}] seconds')
+        self.api_key, self.model = api_key, model
+        self.attempts, self.attempt_timeout = attempts, attempt_timeout
+        self.transport = transport
+        self.client = None
+        self.closed = False
+        self.last_attempts = 0
+        self.last_errors = []
+
+    async def start(self):
+        if self.closed:
+            raise WakeRouterError('closed')
+        if self.client is None:
+            import httpx
+            self.client = httpx.AsyncClient(transport=self.transport, timeout=self.timeout)  # hedged attempts may outlive one interval
+
+    async def classify(self, text, *, context=(), speaker=None, speaker_id=None):
+        await self.start()
+        payload = {'context': list(context)[-CONTEXT_TURNS:],
+                   'current': {'role': 'human', 'text': text, 'speaker': speaker, 'speaker_id': speaker_id}}
+        body = {'model': self.model, 'max_tokens': 400, 'temperature': 0,
+                'reasoning': {'effort': 'minimal', 'exclude': True},
+                'messages': [{'role': 'user', 'content': INSTRUCTION + json.dumps(payload, ensure_ascii=False)}]}
+        errors, running, started, order = [], set(), 0, {}
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
+        next_start, retry_now = loop.time(), True
+
+        def give_up(code):
+            # Diagnostics travel with this call's error: concurrent turns share the router object.
+            self.last_attempts, self.last_errors = started, errors
+            exc = WakeRouterError(code)
+            exc.attempts, exc.errors = started, list(errors)
+            return exc
+
+        try:
+            while True:
+                now = loop.time()
+                if started < self.attempts and (retry_now or now >= next_start):
+                    if running and not retry_now:
+                        errors.append('timeout')  # an interval passed without an answer: hedge it
+                    started += 1
+                    task = asyncio.ensure_future(self._once(body))
+                    order[task] = started
+                    running.add(task)
+                    next_start, retry_now = now + self.attempt_timeout, False
+                if not running:
+                    break
+                wake_at = min(deadline, next_start) if started < self.attempts else deadline
+                done, running = await asyncio.wait(running, timeout=max(0.0, wake_at - loop.time()),
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                # Retrieve every finished outcome; a refused key wins over a simultaneous answer.
+                done = sorted(done, key=order.get)  # several in one batch: the earliest attempt speaks first
+                failures = [t.exception() for t in done if t.exception() is not None]
+                answers = [t.result() for t in done if t.exception() is None]
+                for exc in failures:
+                    errors.append(exc.args[0] if isinstance(exc, WakeRouterError) else type(exc).__name__)
+                if any(isinstance(exc, WakeRouterError) and exc.args[0] == 'unauthorized' for exc in failures):
+                    raise give_up('unauthorized')  # the key itself is refused; retrying cannot help
+                if answers:
+                    # An answer that lands just after the deadline is still used: it beats the local fallback.
+                    self.last_attempts, self.last_errors = started, errors
+                    return answers[0]
+                if failures:
+                    retry_now = True  # a failed attempt is retried at once
+                if loop.time() >= deadline:
+                    if running:
+                        errors.append('timeout')
+                    break
+        finally:
+            for task in running:
+                task.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+        raise give_up(errors[-1] if errors else 'failed')
+
+    async def _once(self, body):
+        response = await self.client.post(OPENROUTER_URL, json=body, headers={
+            'Authorization': f'Bearer {self.api_key}', 'X-Title': 'Sparkie wake check'})
+        if response.status_code in (401, 402, 403):
+            raise WakeRouterError('unauthorized')
+        if response.status_code in RETRYABLE_STATUS or response.status_code >= 500:
+            raise WakeRouterError(f'http_{response.status_code}')
+        if response.status_code != 200:
+            raise WakeRouterError(f'http_{response.status_code}')
+        try:
+            text = response.json()['choices'][0]['message']['content']
+            if not isinstance(text, str):
+                raise TypeError
+            value = json.loads(text)  # the same strict contract as the Devin router: bare JSON only
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            raise WakeRouterError('invalid_result') from None
+        if not isinstance(value, dict) or set(value) != {'decision'} or value['decision'] not in ('accept', 'reject'):
+            raise WakeRouterError('invalid_result')
+        return value['decision']
+
+    @property
+    def timeout(self):
+        """The whole budget for one turn, all attempts included."""
+        return self.attempts * self.attempt_timeout
+
+    async def close(self):
+        self.closed = True
+        client, self.client = self.client, None
+        if client is not None:
+            await client.aclose()

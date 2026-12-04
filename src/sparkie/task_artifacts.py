@@ -37,8 +37,11 @@ def image_mime(data):
     return None
 
 
-def materialize_result(result, workspace):
-    """Return summary plus optional artifact/error. Plain answers stay compatible."""
+def materialize_result(result, workspace, roots=None):
+    """Return summary plus optional artifact/error. Plain answers stay compatible.
+
+    `roots` limits which folders a declared document may come from; by default the workspace and
+    the user's Desktop."""
     matches = list(_DECLARATION.finditer(result))
     if not matches:
         if '```sparkie-artifact' in result:
@@ -54,8 +57,16 @@ def materialize_result(result, workspace):
             raise ValueError('invalid_document_path')
         root = Path(workspace).resolve()
         path = Path(raw_path).expanduser()
+        if roots is not None:
+            # A pinned folder: the folder and the declared path must already be real paths, so a
+            # symlink swapped in anywhere along the way cannot redirect the read.
+            literal = Path(os.path.normpath(root / path))
+            if any(os.path.realpath(r) != os.path.normpath(r) for r in roots) or os.path.realpath(literal) != str(literal):
+                raise ValueError('document_path_not_real')
         path = (root / path).resolve()
-        if not any(path.is_relative_to(allowed) for allowed in (root, (Path.home() / 'Desktop').resolve())):
+        allowed_roots = ([Path(r).resolve() for r in roots] if roots is not None
+                         else [root, (Path.home() / 'Desktop').resolve()])
+        if not any(path.is_relative_to(allowed) for allowed in allowed_roots):
             raise ValueError('document_outside_output_roots')
         suffix = path.suffix.lower()
         mime = IMAGE_MIMES.get(suffix)

@@ -1,5 +1,6 @@
 """Durable transcript and bounded, asynchronous background jobs."""
 import asyncio
+import contextlib
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -37,11 +38,17 @@ class TaskCenter:
     def __init__(self, ledger, worker, emit):
         self.ledger, self.worker, self.emit = ledger, worker, emit
         self.jobs, self.runners = {}, {}
-        self.semaphore = asyncio.Semaphore(1)
+        # A worker that runs one process per task (Claude) has no limit unless one is configured
+        # (max_parallel None); persistent single-session workers (Devin) and Codex keep one at a time.
+        limit = getattr(worker, 'max_parallel', 1)
+        self.max_parallel = None if limit is None else max(1, int(limit))
+        self.semaphore = (contextlib.nullcontext() if self.max_parallel is None
+                          else asyncio.Semaphore(self.max_parallel))
         self.notifications = asyncio.Queue()
         self.notified = set()
         self.updates = {}
         self.warmup = None
+        self.closing = False
 
     def start(self):
         if hasattr(self.worker, 'start') and self.warmup is None:
@@ -55,18 +62,44 @@ class TaskCenter:
                     self.emit('task_backend_failed', backend=self.worker.backend, error_type=type(exc).__name__)
             self.warmup = asyncio.create_task(prepare())
 
-    def _save(self, job):
-        if job['status'] in ('completed', 'failed') and 'announcement' not in job:
+    def _save(self, job, strict=False):
+        """Persist all jobs and report this one. Only submit is strict: elsewhere a failed write
+        must not hide a status change, and the next save rewrites every job anyway."""
+        announce = job.get('announce', True)
+        if announce and job['status'] in ('completed', 'failed') and 'announcement' not in job:
             job['announcement'] = {'state': 'pending', 'attempt': 0,
                                    'order': len(self.notified)}
         path = self.ledger.directory / 'tasks.json'
         temporary = path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(list(self.jobs.values()), ensure_ascii=False, indent=2))
-        temporary.replace(path)
+        # Progress events rewrite this file often, and several tasks may run at once, so it holds
+        # metadata only: each transcript snapshot is written once to its own file, and artifact
+        # content stays in memory and on the workspace channel.
+        try:
+            temporary.write_text(json.dumps([self._record(j) for j in self.jobs.values()],
+                                            ensure_ascii=False, indent=2))
+            temporary.replace(path)
+        except OSError as exc:
+            if strict:
+                raise
+            self.emit('task_save_failed', task_id=job['task_id'], status=job['status'], error_type=type(exc).__name__)
         self.emit('background_task', **{k: v for k, v in job.items() if k != 'snapshot'})
-        if job['status'] in ('completed', 'failed') and job['task_id'] not in self.notified:
+        # Results of dispatcher-started work are not spoken from here; the dispatcher decides that.
+        if announce and job['status'] in ('completed', 'failed') and job['task_id'] not in self.notified:
             self.notified.add(job['task_id'])
             self.notifications.put_nowait(self.status(job['task_id']))
+
+    def _record(self, job):
+        record = {k: v for k, v in job.items() if k not in ('snapshot', 'artifact')}
+        if job.get('artifact'):
+            record['artifact'] = {k: v for k, v in job['artifact'].items() if k != 'content'}
+        return record
+
+    def _write_snapshot(self, job):
+        directory = self.ledger.directory / 'task-snapshots'
+        directory.mkdir(exist_ok=True, mode=0o700)
+        path = directory / f"{job['task_id']}-r{job.get('revision', 0)}.json"
+        path.write_text(json.dumps(job['snapshot'], ensure_ascii=False))
+        job['snapshot_file'] = str(path)
 
     def pending_announcements(self):
         return [self.status(job['task_id']) for job in sorted(
@@ -111,7 +144,19 @@ class TaskCenter:
                       basis='explicit_human_confirmation')
         return True
 
-    def submit(self, request, artifact_title=None):
+    def submit(self, request, artifact_title=None, access='full', announce=True, model=None):
+        """access 'full' is the normal worker; 'research' may only read, look things up and write in its
+        own task folder. announce=False keeps the result out of the voice model's automatic
+        announcements. model picks this task's model on a worker that supports it (supports_model);
+        other workers run their own model and the choice is only recorded."""
+        if self.closing:
+            return {'error': 'task_center_closed'}
+        if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 80):
+            return {'error': 'invalid_model'}
+        if access not in ('full', 'research'):
+            return {'error': 'invalid_access'}
+        if access == 'research' and not getattr(self.worker, 'supports_access', False):
+            return {'error': 'research_access_unsupported'}
         if not isinstance(request, str) or not request.strip() or len(request) > 8000:
             return {'error': 'invalid_request'}
         if artifact_title is not None:
@@ -121,13 +166,21 @@ class TaskCenter:
         task_id = uuid4().hex[:12]
         snapshot = self.ledger.snapshot()
         job = {'task_id': task_id, 'request': request, 'artifact_title': artifact_title,
-               'status': 'queued', 'created_at': time.time(),
+               'status': 'queued', 'created_at': time.time(), 'access': access, 'announce': bool(announce),
+               'requested_model': model,
                'transcript_records': len(snapshot), 'snapshot': snapshot,
                'context_note': 'All finalized transcript available at delegation; newer speech is not included. '
                                'The request also carries speech heard directly by Realtime.'}
         self.jobs[task_id] = job
         self.updates[task_id] = asyncio.Queue()
-        self._save(job)
+        try:
+            self._write_snapshot(job)
+            self._save(job, strict=True)
+        except OSError:
+            # Nothing runs unless it was recorded; the caller may safely try again.
+            self.jobs.pop(task_id, None)
+            self.updates.pop(task_id, None)
+            return {'error': 'persist_failed'}
         self.runners[task_id] = asyncio.create_task(self._run(job))
         return {'task_id': task_id, 'status': 'queued', 'awaiting_background': True,
                 'artifact_title': artifact_title,
@@ -146,22 +199,34 @@ class TaskCenter:
 
     async def _run_worker(self, job):
         async with self.semaphore:
+            chosen = job.get('requested_model') if getattr(self.worker, 'supports_model', False) else None
             job.update(status='running', started_at=time.time(),
-                       backend=getattr(self.worker, 'backend', 'unknown'), model=getattr(self.worker, 'model', None))
+                       backend=getattr(self.worker, 'backend', 'unknown'),
+                       model=chosen or getattr(self.worker, 'model', None))
             self._save(job)
             def progress(**fields):
                 job.update(**fields, progress_at=time.time())
                 self._save(job)
+            extra = {'access': job.get('access', 'full')} if getattr(self.worker, 'supports_access', False) else {}
+            if chosen:
+                extra['model'] = chosen
             if getattr(self.worker, 'supports_updates', False):
                 job['result'] = await self.worker.run_with_progress(
                     job['request'], job['snapshot'], progress, updates=self.updates[job['task_id']],
-                    initial_revision=job.get('revision', 0))
+                    initial_revision=job.get('revision', 0), **extra)
             elif hasattr(self.worker, 'run_with_progress'):
-                job['result'] = await self.worker.run_with_progress(job['request'], job['snapshot'], progress)
+                job['result'] = await self.worker.run_with_progress(job['request'], job['snapshot'], progress, **extra)
             else:
                 job['result'] = await self.worker.run(job['request'], job['snapshot'])
-            job.update(await asyncio.to_thread(materialize_result, job['result'],
-                                               getattr(self.worker, 'workspace', Path.cwd())))
+            # Research work may write only in its own task folder, so it may publish a document only
+            # from there; reading any path it names would let it push other workspace files to the meeting.
+            if job.get('access') != 'research':
+                job.update(await asyncio.to_thread(materialize_result, job['result'],
+                                                   getattr(self.worker, 'workspace', Path.cwd())))
+            elif job.get('output_directory'):
+                job.update(await asyncio.to_thread(materialize_result, job['result'],
+                                                   getattr(self.worker, 'workspace', Path.cwd()),
+                                                   roots=[job['output_directory']]))
             job['status'] = 'completed'
 
     def status(self, task_id):
@@ -177,6 +242,9 @@ class TaskCenter:
         job = self.jobs.get(task_id)
         if not job:
             return {'error': 'unknown_task'}
+        if job.get('updates_closed'):
+            return {'error': 'task_already_finishing', 'status': job['status'],
+                    'note': 'The worker already returned its result. This request was not changed.'}
         running_update = (job['status'] == 'running'
                           and getattr(self.worker, 'supports_updates', False))
         if job['status'] != 'queued' and not running_update:
@@ -184,11 +252,17 @@ class TaskCenter:
                     'note': 'This request was not changed. Do not claim the running action was redirected.'}
         if not isinstance(request, str) or not request.strip() or len(request) > 8000:
             return {'error': 'invalid_request'}
+        # Stage the new revision on disk first: if that fails, neither the job nor the worker changes.
+        staged = {'task_id': task_id, 'revision': job.get('revision', 0) + 1, 'snapshot': self.ledger.snapshot()}
+        try:
+            self._write_snapshot(staged)
+        except OSError:
+            return {'error': 'persist_failed'}
         job.setdefault('request_history', []).append({'request': job['request'],
                                                      'revision': job.get('revision', 0)})
-        job.update(request=request, snapshot=self.ledger.snapshot(),
+        job.update(request=request, snapshot=staged['snapshot'], snapshot_file=staged['snapshot_file'],
                    transcript_records=len(self.ledger.records), updated_at=time.time(),
-                   revision=job.get('revision', 0) + 1)
+                   revision=staged['revision'])
         if running_update:
             self.updates[task_id].put_nowait((request, job['snapshot'], job['revision']))
             job.update(update_delivery='pending',
@@ -206,6 +280,7 @@ class TaskCenter:
         return self.status(task_id)
 
     async def close(self):
+        self.closing = True
         if self.warmup:
             self.warmup.cancel()
         for runner in self.runners.values():

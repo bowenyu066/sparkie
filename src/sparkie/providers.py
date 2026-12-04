@@ -50,6 +50,9 @@ def failure_details(exc):
         'semantic_transcript_alignment_timeout': ('session', 'semantic_transcript_alignment_timeout'),
         'semantic_turn_buffer_limit': ('session', 'semantic_turn_buffer_limit'),
         'semantic_provider_close_timeout': ('session', 'semantic_provider_close_timeout'),
+        'openai_stt_error': ('openai', 'stt_error'),
+        'openai_stt_closed': ('openai', 'stt_closed'),
+        'openai_stt_final_timeout': ('openai', 'stt_final_timeout'),
     }
     provider, reason = reasons.get(str(exc), ('unknown', 'unclassified'))
     result = {'error_type': type(exc).__name__, 'provider': provider, 'reason': reason}

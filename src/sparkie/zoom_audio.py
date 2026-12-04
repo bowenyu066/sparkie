@@ -546,10 +546,16 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
         return self.participants.get(speaker_id, {}).get('is_self', False)
 
     def meeting_end_observed(self):
-        for _ in self.join_progress.read():
-            pass
-        if self.join_progress.state == 7:
-            return self.join_progress.snapshot()
+        # The log is read only during the join and grows with audio diagnostics all meeting
+        # (676 KB in a 19-minute meeting); each read takes 64 KB, so catch up to its end.
+        progress = self.join_progress
+        for _ in range(4096):
+            before = progress.offset
+            progress.read()
+            if progress.offset == before:
+                break
+        if progress.state == 7:
+            return progress.snapshot()
         return None
 
     def diagnostics(self):
