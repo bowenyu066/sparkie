@@ -140,6 +140,25 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure_details(caught.exception)['reason'], 'meeting_failed')
         self.assertEqual(failure_details(caught.exception)['meeting_error'], 8)
 
+    async def test_local_playback_failure_survives_meeting_cleanup(self):
+        self.write(['MEETING_STATUS state=3 error=101 reason=0',
+                    'MEETING_PLAYBACK_OFF result=2',
+                    'MEETING_STATUS state=7 error=101 reason=0'])
+        with self.assertRaises(ZoomJoinError) as caught:
+            await self.meeting.join()
+        fields = failure_details(caught.exception)
+        self.assertEqual(fields['reason'], 'local_playback_config_failed')
+        self.assertIn('receiver speaker', fields['hint'])
+
+    async def test_external_meeting_restriction_identifies_the_app_owner_requirement(self):
+        self.write(['SDK_AUTH_RESULT result=0', 'JOIN_REQUEST result=0',
+                    'MEETING_STATUS state=6 error=63 reason=0'])
+        with self.assertRaises(ZoomJoinError) as caught:
+            await self.meeting.join()
+        fields = failure_details(caught.exception)
+        self.assertEqual(fields['reason'], 'external_meeting_restricted')
+        self.assertIn('owns the Meeting SDK app', fields['hint'])
+
     async def test_audio_connect_stall_reports_native_stage_without_stale_success(self):
         self.write(['SDK_INIT result=0', 'AUTO_JOIN_VOIP result=0 enabled=0',
                     'JOIN_REQUEST result=0', 'MEETING_STATUS state=3 error=101 reason=0',

@@ -9,18 +9,26 @@ from pathlib import Path
 
 class NativeStartupTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'macOS clang required')
-    def test_voice_admission_defers_audio_and_configuration_errors_stop_join(self):
+    def test_admission_defers_audio_and_configuration_errors_stop_join(self):
         native = (Path(__file__).resolve().parents[1] / 'native/zoom-macos/main.m').read_text()
         method = '- (void)onZoomSDKAuthReturn:' + native.split(
             '- (void)onZoomSDKAuthReturn:', 1)[1].split('- (void)onZoomAuthIdentityExpired', 1)[0]
+        method += '- (void)onMeetingStatusChange:' + native.split(
+            '- (void)onMeetingStatusChange:', 1)[1].split('- (void)publishParticipants {', 1)[0]
         harness = r'''
 #import <Foundation/Foundation.h>
 typedef int ZoomSDKAuthError;
 typedef int ZoomSDKError;
 enum { ZoomSDKAuthError_Success = 0, ZoomSDKError_Success = 0, ZoomSDKError_Failed = 1, ZoomSDKUserType_WithoutLogin = 0 };
+typedef int ZoomSDKMeetingStatus, ZoomSDKMeetingError, EndMeetingReason;
+enum { ZoomSDKMeetingStatus_InMeeting, ZoomSDKMeetingStatus_Failed, ZoomSDKMeetingStatus_Ended };
+enum { ActionMeetingCmd_JoinVoip, ActionMeetingCmd_UnMuteAudio };
 static BOOL autoAudio, muted, noAudio;
 static BOOL previewShown, noController, noOptions, passwordPrompts;
 static int configError, previewError, joins;
+static BOOL playbackEnabled, refuseToSilence, externalMic, voiceJoin;
+static int audioJoins, unmuteCommands, audioSubscriptions;
+static unsigned bridge_self_id;
 @interface ZoomSDKAudioSetting : NSObject
 - (int)enableMuteMicJoinVoip:(BOOL)value;
 - (int)enableAutoJoinVoip:(BOOL)value;
@@ -67,11 +75,34 @@ static ZoomSDKMeetingConfiguration *sharedOptions;
 @protocol ZoomSDKMeetingActionControllerDelegate
 @end
 static id actionDelegate;
+@interface User : NSObject
+- (unsigned)getUserID;
+@end
+@implementation User
+- (unsigned)getUserID { return 9; }
+@end
 @interface ZoomSDKMeetingActionController : NSObject
 @property id delegate;
+- (ZoomSDKError)enablePlayMeetingAudio:(BOOL)enabled;
+- (BOOL)isPlayMeetingAudioEnabled;
+- (ZoomSDKError)actionMeetingWithCmd:(int)cmd userID:(unsigned)user onScreen:(unsigned)screen;
+- (User *)getMyself;
 @end
 @implementation ZoomSDKMeetingActionController
 - (void)setDelegate:(id)value { actionDelegate = value; }
+- (ZoomSDKError)enablePlayMeetingAudio:(BOOL)enabled {
+    if (refuseToSilence) return ZoomSDKError_Failed;
+    playbackEnabled = enabled;
+    return ZoomSDKError_Success;
+}
+- (BOOL)isPlayMeetingAudioEnabled { return playbackEnabled; }
+- (ZoomSDKError)actionMeetingWithCmd:(int)cmd userID:(unsigned)user onScreen:(unsigned)screen {
+    if (playbackEnabled || externalMic != voiceJoin) _Exit(19);
+    if (cmd == ActionMeetingCmd_JoinVoip) audioJoins++;
+    if (cmd == ActionMeetingCmd_UnMuteAudio) unmuteCommands++;
+    return ZoomSDKError_Success;
+}
+- (User *)getMyself { return [User new]; }
 @end
 typedef int JoinMeetingReqInfoType;
 enum { JoinMeetingReqInfoType_None = 0 };
@@ -109,15 +140,35 @@ static BOOL helperCancelled;
     return 0;
 }
 @end
+@interface ZoomSDKRawDataAudioSourceController : NSObject
+- (ZoomSDKError)setExternalAudioSource:(id)source;
+@end
+@implementation ZoomSDKRawDataAudioSourceController
+- (ZoomSDKError)setExternalAudioSource:(id)source {
+    externalMic = source != nil;
+    return ZoomSDKError_Success;
+}
+@end
+@interface RawDataController : NSObject
+- (ZoomSDKError)getRawDataAudioSourceHelper:(ZoomSDKRawDataAudioSourceController **)source;
+@end
+@implementation RawDataController
+- (ZoomSDKError)getRawDataAudioSourceHelper:(ZoomSDKRawDataAudioSourceController **)source {
+    *source = [ZoomSDKRawDataAudioSourceController new];
+    return ZoomSDKError_Success;
+}
+@end
 @interface ZoomSDK : NSObject
 + (ZoomSDK *)sharedSDK;
 - (Settings *)getSettingService;
 - (ZoomSDKMeetingService *)getMeetingService;
+- (RawDataController *)getRawDataController;
 @end
 @implementation ZoomSDK
 + (ZoomSDK *)sharedSDK { return [ZoomSDK new]; }
 - (Settings *)getSettingService { return [Settings new]; }
 - (ZoomSDKMeetingService *)getMeetingService { return [ZoomSDKMeetingService new]; }
+- (RawDataController *)getRawDataController { return [RawDataController new]; }
 @end
 @interface Receiver : NSObject
 @property NSDictionary *config;
@@ -125,10 +176,17 @@ static BOOL helperCancelled;
 @property int exitCode;
 @property BOOL stopped;
 @property BOOL stopping;
+@property BOOL inMeeting;
+@property NSTimer *unmuteTimer;
+@property NSTimer *participantTimer;
 - (void)shutdown;
 @end
 @implementation Receiver
 - (void)shutdown { self.stopped = YES; }
+- (void)ensureUnmuted {}
+- (void)publishParticipants {}
+- (void)tryAudio { audioSubscriptions++; }
+- (void)tryStartShare {}
 ''' + method + r'''
 @end
 int main() {
@@ -147,17 +205,33 @@ int main() {
                 if (joins || !receiver.stopped || receiver.exitCode != 1) return 11;
             } else {
                 if (joins != 1 || receiver.stopped) return 12;
-                // Voice admission must not initialize local audio before the
-                // InMeeting callback can install the external microphone.
-                if (mode == 0 && (autoAudio || !noAudio)) return 13;
-                // The receive-only probe retains its original auto-audio mode.
-                if (mode == 1 && (!autoAudio || noAudio)) return 14;
+                // Both modes defer VoIP so the receiver can turn off its speaker first.
+                if (autoAudio || !noAudio) return 13;
             }
         }
         // A wrong passcode is cancelled and stops the receiver instead of waiting.
         Receiver *receiver = [Receiver new];
         [receiver onJoinMeetingResponse:[ZoomSDKJoinMeetingHelper new]];
         if (!helperCancelled || !receiver.stopped || receiver.exitCode != 1) return 18;
+        // Voice and the probe both disable SDK speaker output before connecting.
+        // The probe stays muted, and the voice path uses the virtual source.
+        for (int mode = 0; mode < 3; mode++) {
+            Receiver *receiver = [Receiver new];
+            receiver.voice = voiceJoin = mode != 1;
+            refuseToSilence = mode == 2;
+            playbackEnabled = YES;
+            externalMic = NO;
+            audioJoins = unmuteCommands = audioSubscriptions = 0;
+            [receiver onMeetingStatusChange:ZoomSDKMeetingStatus_InMeeting meetingError:0 EndReason:0];
+            if (refuseToSilence) {
+                if (!receiver.stopped || receiver.exitCode != 1 || audioJoins || audioSubscriptions) return 20;
+            } else {
+                if (receiver.stopped || playbackEnabled || audioJoins != 1 || audioSubscriptions != 1) return 21;
+                if (unmuteCommands != (voiceJoin ? 1 : 0)) return 22;
+            }
+            [receiver.unmuteTimer invalidate];
+            [receiver.participantTimer invalidate];
+        }
     }
     return 0;
 }

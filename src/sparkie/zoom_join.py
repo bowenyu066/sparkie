@@ -61,10 +61,13 @@ class NativeJoinProgress:
             if values != (self.state, self.error, self.end_reason):
                 self.changed_at = self.clock()
             self.state, self.error, self.end_reason = values
-            if self.state in (6, 7):
-                self.failure = 'meeting_failed' if self.state == 6 else 'meeting_ended_before_audio'
+            if self.state in (6, 7) and self.failure is None:
+                if self.state == 6:
+                    self.failure = 'external_meeting_restricted' if self.error == 63 else 'meeting_failed'
+                else:
+                    self.failure = 'meeting_ended_before_audio'
             return True
-        match = re.fullmatch(rb'(SDK_INIT|SDK_AUTH_REQUEST|SDK_AUTH_RESULT|MUTE_ON_JOIN|JOIN_PREVIEW_OFF|PASSCODE_PROMPTS_OFF|JOIN_REQUEST|AUDIO_SOURCE_SET|AUDIO_SOURCE_HELPER|JOIN_VOIP) result=(-?[0-9]{1,5})', line)
+        match = re.fullmatch(rb'(SDK_INIT|SDK_AUTH_REQUEST|SDK_AUTH_RESULT|MUTE_ON_JOIN|JOIN_PREVIEW_OFF|PASSCODE_PROMPTS_OFF|JOIN_REQUEST|MEETING_PLAYBACK_OFF|AUDIO_SOURCE_SET|AUDIO_SOURCE_HELPER|JOIN_VOIP) result=(-?[0-9]{1,5})', line)
         if match:
             self.stage, self.result = match[1].decode(), int(match[2])
             if self.result != 0:
@@ -73,6 +76,7 @@ class NativeJoinProgress:
                                 'JOIN_PREVIEW_OFF': 'join_preview_config_failed',
                                 'PASSCODE_PROMPTS_OFF': 'join_preview_config_failed',
                                 'JOIN_REQUEST': 'join_request_failed',
+                                'MEETING_PLAYBACK_OFF': 'local_playback_config_failed',
                                 'AUDIO_SOURCE_SET': 'audio_source_failed',
                                 'AUDIO_SOURCE_HELPER': 'audio_source_failed',
                                 'JOIN_VOIP': 'audio_join_failed'}[self.stage]
@@ -122,6 +126,10 @@ class NativeJoinProgress:
             fields['hint'] = 'Zoom SDK initialization has not returned. Check macOS Keychain prompts for SparkieZoom.'
         elif self.stage == 'JOIN_VOIP_BEGIN':
             fields['hint'] = 'The SDK audio-connect call has not returned. Inspect native CoreAudio/device startup; meeting admission alone does not prove audio readiness.'
+        elif self.failure == 'local_playback_config_failed':
+            fields['hint'] = 'Zoom could not turn off the receiver speaker. Verify the supported Meeting SDK version before retrying.'
+        elif self.failure == 'external_meeting_restricted':
+            fields['hint'] = 'Host the test meeting with the Zoom account that owns the Meeting SDK app.'
         return fields
 
     def timeout_reason(self):
