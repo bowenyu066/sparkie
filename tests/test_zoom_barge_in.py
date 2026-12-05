@@ -31,6 +31,8 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
         self.policy = ZoomOutputPolicy(self.audio, emit)
         self.center = TaskCenter(TranscriptLedger(temp.name), None, emit)
         self.agent = RealtimeAgent('unused', self.audio, self.center, emit, output_policy=self.policy)
+        # Playback tests send audio without its words; PreambleHoldTests cover the opener hold.
+        self.agent.hold_preambles = False
         async def send(raw): self.sent.append(json.loads(raw))
         self.agent.ws = SimpleNamespace(send=send)
         await self.audio.join()

@@ -91,6 +91,86 @@ NOTHING_SAID_YET_NOTE = (
     'the room needs to hear.')
 
 NAME_ANYWHERE = re.compile(r'(?<![a-z0-9_])spark(?:ie|y)(?![a-z0-9_])', re.I)
+# Spoken preambles ("我先查一下。", "Let me check.") announce what Sparkie is about to do instead of doing it.
+# In meetings the first spoken item of each reply is held until its opening words are known; an opening
+# that only narrates, spoken as an item of its own and followed by more output in the same reply (another
+# message or a tool call), is dropped unheard. The hold costs about the time to the first clause.
+_PAUSE = r'[\s,，.。!！、…~～]'
+PREAMBLE_ACK = re.compile(
+    r'^\s*(?:(?:好的|好吧|没问题|收到|明白了?|(?:ok(?:ay)?|sure|alright|all right|got it|yes|yeah|of course)(?![a-z])|'
+    r'(?:好|嗯+|哦|行|可以)(?=' + _PAUSE + r'|$))' + _PAUSE + r'*)+', re.I)
+# A clause that only says Sparkie is about to look, think or check, or asks the room to wait.
+PREAMBLE_NARRATION = re.compile(
+    # Chinese: "let me / I'll first / I'll now ..." already announces an action, whatever the verb.
+    r'^(?:(?:让我们?|我们?(?:先|来|这就|马上|现在就|会先)|先(?:帮你|给你|帮大家|给大家|把|来))|'
+    r'我们?(?:查|看|找|算|想|确认|搜)一下|'
+    # English: "let me ..." announces what Sparkie is about to do, whatever the verb ("let me know" asks the room).
+    r"let me\s+(?!know\b)[a-z]+|"
+    r"(?:i'm|i am)\s+(?:just\s+|now\s+)?(?:checking|looking (?:into|it up|that up)|searching|digging|researching|"
+    r"pulling (?:that|it|this) up|putting together)|"
+    r"(?:i'll|i will|i'm going to|i am going to)\s+(?:just\s+|quickly\s+|go\s+|first\s+|now\s+)*"
+    r'(?:check|look|see|find|think|search|calculat|figur|confirm|verif|dig|research|summari[sz]|recap|outline|'
+    r'explain|clarify|draft|walk (?:you|everyone|us) through|break (?:it|this|that) down|lay (?:it|this|that) out|'
+    r'go (?:over|through)|run through|pull (?:that|it|this) up|pull together|put together|sort (?:it|this|that) out)\w*|'
+    r"let(?:'s| us)\s+(?:just\s+|quickly\s+)*(?:see|check|look|think|figure)\w*)", re.I)
+# The start of an English narration whose verb has not arrived yet ("I'm going to quickly ch").
+PREAMBLE_HEAD = re.compile(
+    r"^(?:let me|let's|let us|i'll|i will|i'm going to|i am going to|i'm|i am)(?:\s+(?:just|quickly|go|first|now))*"
+    r"(?:\s+[a-z]*)?$", re.I)
+# A reply made only of these words still answers a yes/no question, so it is never dropped.
+PREAMBLE_ANSWER = re.compile(r'(?:^|[^a-z])(?:yes|yeah|no)(?![a-z])|可以|是的|对', re.I)
+PREAMBLE_FILLER = re.compile(
+    r'^(?:稍等(?:一下)?|等(?:一下|我一下)|马上|好问题|问得好|one (?:sec|second|moment)|hold on|'
+    r'just a (?:sec|second|moment)|give me a (?:sec|second|moment)|(?:good|great) question)$', re.I)
+CLAUSE_END = re.compile(r'[，,。.!?！？；;:：…]')
+CLAUSE_SPLIT = re.compile(r'([，,。.!?！？；;:：…])')
+SENTENCE_OR_COLON = set('。.!?！？:：；;…')
+# A narrating clause that announces the answer itself works like a colon: what follows is content.
+ANSWER_INTRO = re.compile(r'结论|答案|结果是|简单说|直接说|in short|short answer|bottom line|the answer', re.I)
+# Audio arrives several times faster than its words, so the hold is bounded by wall time, not audio length.
+PREAMBLE_WAIT_SECONDS = 1.2  # no verdict yet: play anyway
+# A narrating opener is held until the reply goes on (dropped) or ends (played): the model often thinks for
+# seconds after one, and playing it late would only add a filler after the silence. Bounded for safety.
+PREAMBLE_SUSPECT_SECONDS = 15.0
+PREAMBLE_MAX_BYTES = 960_000  # 20 s of 24 kHz PCM16, a memory bound only
+
+
+def _narrating(clause):
+    return (not PREAMBLE_ACK.sub('', clause, count=1).strip() or bool(PREAMBLE_FILLER.match(clause))
+            or bool(PREAMBLE_NARRATION.match(clause)))
+
+
+def preamble_verdict(text, final):
+    """'release' when the item says something beyond narrating what Sparkie is about to do, 'suspect' while
+    every clause so far only acknowledges, narrates or asks to wait, None while the opening is still unknown."""
+    rest = PREAMBLE_ACK.sub('', text, count=1).strip()
+    if not rest:
+        if not final or not text.strip():
+            return None
+        return 'release' if PREAMBLE_ANSWER.search(text) else 'suspect'
+    parts = CLAUSE_SPLIT.split(rest)  # clause, delimiter, clause, ...
+    clauses, ends = [part.strip() for part in parts[0::2]], parts[1::2]
+    *ended, last = clauses
+    narrating = False  # inside a sentence that opened by narrating
+    for clause, end in zip(ended, ends):
+        if clause:
+            # A narrating clause carries through the rest of its sentence ("我先给你一个大概印象，价格用口语说清楚。");
+            # a colon brings in content, so an answer after it ("我先说结论：周五可以。") plays whole.
+            if not (narrating or _narrating(clause)):
+                return 'release'
+            # Only an announced action carries on; after a bare filler ("Good question,") the next clause counts.
+            narrating = narrating or bool(PREAMBLE_NARRATION.match(clause))
+        if end in SENTENCE_OR_COLON or ANSWER_INTRO.search(clause):
+            narrating = False
+    if last and not narrating and not _narrating(last):
+        if not final and PREAMBLE_HEAD.match(last):
+            return 'suspect' if ended else None  # its verb is still to come
+        if final or len(last) >= (6 if ended else 16):
+            return 'release'
+        return 'suspect' if ended else None
+    return 'suspect'
+
+
 MAX_ANNOUNCEMENTS_PER_RESPONSE = 3
 MAX_ANNOUNCED_RESULT_CHARS = 4000
 
@@ -340,6 +420,13 @@ class RealtimeAgent:
         self.wake_failures = 0
         # Requests from the background dispatcher to say something unprompted (dispatcher.SpeechRequest).
         self.speech_requests = []
+        # Preamble hold (meetings only): {item_id: {'response', 'chunks', 'bytes', 'state', 'audio_done',
+        # 'transcript', 'since'}} for the first spoken item of a reply; hold_checked lists the replies
+        # whose first item was already considered.
+        self.hold_preambles = output_policy is not None
+        self.held = {}
+        self.hold_checked = set()
+        self.dropped_items = set()
 
     def remember_wake_assistant(self, item_id):
         if self.wake_router is None:
@@ -688,7 +775,7 @@ class RealtimeAgent:
             if output is not None and self._heard(output):
                 self.spoken_context_line = max(self.spoken_context_line, line)
                 del self.spoken_items[item]
-            elif output is None or output.cancelled.is_set():
+            elif (output is None and item not in self.held) or (output is not None and output.cancelled.is_set()):
                 del self.spoken_items[item]
         return self.spoken_context_line
 
@@ -925,6 +1012,9 @@ class RealtimeAgent:
             if owner in affected and item_id not in self.truncated_items and item_id not in getattr(self.audio, 'outputs', {}):
                 self.discarded_items[item_id] = owner
                 self.remember_draft(item_id)
+        for item_id in list(self.held):
+            if item_id in self.held:  # an item waiting behind one goes with it
+                await self._drop_hold(item_id, preamble=False)  # never played; truncated with its response
         offers = self.pending_offers + [offer for r in affected for offer in self.response_offers.pop(r, [])]
         # Stop local/native output before any provider network operation.
         try:
@@ -1146,22 +1236,35 @@ class RealtimeAgent:
             self.content_indexes[event['item_id']] = event.get('content_index', 0)
             if self.output_policy is not None and not self.output_policy.accept_item(event.get('response_id'), event['item_id']):
                 self.cancelled.add(event.get('response_id'))
+            if event['item_id'] in self.dropped_items:
+                return
             if event.get('response_id') not in self.cancelled and not self.awaiting_turn:
+                pcm = base64.b64decode(event['delta'], validate=True)
+                await self._settle_holds(event.get('response_id'), next_item=event['item_id'])
+                if await self._hold_audio(event['item_id'], event.get('response_id'), pcm):
+                    return
                 self.speaking_item = event['item_id']
                 try:
-                    self.audio.append_output(event['item_id'], base64.b64decode(event['delta'], validate=True))
+                    self.audio.append_output(event['item_id'], pcm)
                     if self.answering is not None and self.answering['response'] == event.get('response_id'):
                         self.answering['items'].add(event['item_id'])
                 except PlaybackLimitError as exc:
                     self.emit('realtime_playback_limited', **failure_details(exc))
                     await self._interrupt()
-            elif (event['item_id'] not in getattr(self.audio, 'outputs', {}) and
+                return
+            if event['item_id'] in self.held:
+                await self._drop_hold(event['item_id'], preamble=False)
+            if (event['item_id'] not in getattr(self.audio, 'outputs', {}) and
                   event['item_id'] not in self.truncated_items):
                 self.discarded_items[event['item_id']] = event.get('response_id')
                 if event.get('response_id') in self.completed_responses:
                     await self.truncate_discarded(event['item_id'])
         elif kind == 'response.output_audio.done':
             self.content_indexes[event['item_id']] = event.get('content_index', 0)
+            if event['item_id'] in self.held:
+                self.held[event['item_id']]['audio_done'] = True
+                await self._judge_hold(event['item_id'])  # a release now also finishes its output
+                return
             if (event.get('response_id') in self.cancelled and
                     event['item_id'] not in getattr(self.audio, 'outputs', {}) and
                     event['item_id'] not in self.truncated_items):
@@ -1172,6 +1275,10 @@ class RealtimeAgent:
             except PlaybackLimitError as exc:
                 self.emit('realtime_playback_limited', **failure_details(exc))
                 await self._interrupt()
+        elif kind == 'response.output_item.added':
+            item = event.get('item') or {}
+            await self._settle_holds(event.get('response_id'), next_item=item.get('id'),
+                                     next_is_call=item.get('type') == 'function_call')
         elif kind == 'response.output_audio_transcript.delta':
             item_id = event['item_id']
             self.item_responses[item_id] = event.get('response_id')
@@ -1179,8 +1286,10 @@ class RealtimeAgent:
             if item_id in self.final_transcripts:
                 return
             self.generated_text[item_id] = self.generated_text.get(item_id, '') + event['delta']
-            if event.get('response_id') not in self.cancelled:
+            if event.get('response_id') not in self.cancelled and item_id not in self.dropped_items:
                 self.remember_wake_assistant(item_id)
+                self._start_hold(item_id, event.get('response_id'))
+                await self._judge_hold(item_id)
             if event.get('response_id') in self.cancelled:
                 self.remember_draft(item_id)
                 await self.track_cancelled_content(event)
@@ -1194,17 +1303,32 @@ class RealtimeAgent:
             if event.get('response_id') in self.cancelled:
                 self.remember_draft(event['item_id'])
                 await self.track_cancelled_content(event)
-            if event['transcript'].strip():
+            if event['transcript'].strip() and event['item_id'] not in self.dropped_items:
                 # Counts once the room has heard it (_heard_context_line), also when it was cut after that;
                 # a reply cut before then covered nothing.
                 self.spoken_items[event['item_id']] = self.response_context.get(event.get('response_id'), 0)
-            if event.get('response_id') not in self.cancelled:
-                self.emit('assistant_transcript', item_id=event['item_id'], text=event['transcript'])
+            if event['item_id'] in self.dropped_items:
+                pass
+            elif event.get('response_id') not in self.cancelled:
+                self._start_hold(event['item_id'], event.get('response_id'))
+                await self._judge_hold(event['item_id'])
+                hold = self.held.get(event['item_id'])
+                if hold is not None and hold['followed']:
+                    if hold['state'] == 'suspect':
+                        await self._drop_hold(event['item_id'], preamble=True)
+                    else:
+                        await self._release_hold(event['item_id'], 'not_a_preamble')
+                if event['item_id'] in self.held:
+                    self.held[event['item_id']]['transcript'] = event['transcript']  # said once released
+                elif event['item_id'] not in self.dropped_items:
+                    self.emit('assistant_transcript', item_id=event['item_id'], text=event['transcript'])
         elif kind == 'response.function_call_arguments.done':
             call_id = event['call_id']
             if call_id in self.calls:
                 return
             self.calls.add(call_id)
+            await self._settle_holds(event.get('response_id'), next_item=event.get('item_id') or call_id,
+                                     next_is_call=True)
             if (event.get('response_id') in self.cancelled or self.awaiting_turn or
                     event.get('response_id') in self.completed_responses or
                     (self.output_policy is not None and not self.output_policy.allows(event.get('response_id')))):
@@ -1280,6 +1404,7 @@ class RealtimeAgent:
             response_id = response['id']
             if response_id in self.completed_responses:
                 return
+            await self._settle_holds(response_id, cancelled=response.get('status') in ('cancelled', 'failed'))
             self.completed_responses.add(response_id)
             if (response.get('status') == 'cancelled' and response_id not in self.cancelled and
                     response_id == self.response_id):
@@ -1315,7 +1440,8 @@ class RealtimeAgent:
                     self.turn_response_due = True
                 spoken = said_before + [
                     self.generated_text[item] for item, owner in self.item_responses.items()
-                    if owner == response_id and item in self.final_transcripts and self.generated_text.get(item)]
+                    if owner == response_id and item in self.final_transcripts and self.generated_text.get(item)
+                    and item not in self.truncated_items]
                 if self.answering is not None and self.answering.get('speech') is not None:
                     # Planner speech keeps the planner's own instructions (a tool there is refused anyway).
                     pass
@@ -1348,6 +1474,140 @@ class RealtimeAgent:
             self.discarded_items[item_id] = event.get('response_id')
             if event.get('response_id') in self.completed_responses:
                 await self.truncate_discarded(item_id)
+
+    def _held_of(self, response_id):
+        return [item for item, hold in self.held.items() if hold['response'] == response_id]
+
+    def _start_hold(self, item_id, response_id):
+        """The first item of a reply (seen through its audio or its words) is held until its opening is known."""
+        if item_id in self.held:
+            return self.held[item_id]
+        if not self.hold_preambles or response_id is None or response_id in self.hold_checked:
+            return None
+        self.hold_checked.add(response_id)
+        if preamble_verdict(self.generated_text.get(item_id, ''), item_id in self.final_transcripts) == 'release':
+            return None
+        hold = self.held[item_id] = {'response': response_id, 'chunks': [], 'bytes': 0, 'state': 'wait',
+                                     'audio_done': False, 'transcript': None, 'since': time.monotonic(),
+                                     'followed': False}
+        hold['timer'] = asyncio.get_running_loop().create_task(self._hold_timer(item_id, hold))
+        return hold
+
+    async def _hold_timer(self, item_id, hold):
+        await asyncio.sleep(PREAMBLE_WAIT_SECONDS)
+        while self.held.get(item_id) is hold:
+            limit = (PREAMBLE_SUSPECT_SECONDS if hold['state'] in ('suspect', 'behind') or hold['followed']
+                     else PREAMBLE_WAIT_SECONDS)
+            left = hold['since'] + limit - time.monotonic()
+            if left <= 0:
+                await self._release_hold(item_id, 'too_long')
+                return
+            await asyncio.sleep(min(left, 0.1))  # the state, and with it the limit, can change meanwhile
+
+    def _pop_hold(self, item_id):
+        hold = self.held.pop(item_id)
+        if hold['timer'] is not asyncio.current_task():
+            hold['timer'].cancel()
+        return hold
+
+    async def _hold_audio(self, item_id, response_id, pcm):
+        """Hold back PCM of a reply's first spoken item until its opening words are known."""
+        hold = self._start_hold(item_id, response_id)
+        if hold is None:
+            return False
+        hold['chunks'].append(pcm)
+        hold['bytes'] += len(pcm)
+        await self._judge_hold(item_id)  # no-op for an item waiting behind an opener
+        if item_id in self.held and self.held[item_id]['bytes'] > PREAMBLE_MAX_BYTES:
+            await self._release_hold(item_id, 'too_long')
+        return True
+
+    async def _judge_hold(self, item_id, *, final=False):
+        hold = self.held.get(item_id)
+        if hold is None or hold['state'] == 'behind':
+            return
+        # Only the final transcript ends its words: audio finishes well before them.
+        verdict = preamble_verdict(self.generated_text.get(item_id, ''), final or item_id in self.final_transcripts)
+        if verdict == 'release':
+            await self._release_hold(item_id, 'not_a_preamble')
+        else:  # a filler that grows into something else ("马上…" -> "马上就要下雨了") is undecided again
+            hold['state'] = 'suspect' if verdict == 'suspect' else 'wait'
+
+    async def _release_hold(self, item_id, reason):
+        hold = self._pop_hold(item_id)
+        self.emit('realtime_preamble_released', item_id=item_id, reason=reason,
+                  held_ms=round((time.monotonic() - hold['since']) * 1000))
+        try:
+            if hold['chunks']:
+                self.speaking_item = item_id
+                for chunk in hold['chunks']:
+                    self.audio.append_output(item_id, chunk)
+                if self.answering is not None and self.answering['response'] == hold['response']:
+                    self.answering['items'].add(item_id)
+                if hold['audio_done']:
+                    self.audio.finish_output(item_id)
+        except PlaybackLimitError as exc:
+            self.emit('realtime_playback_limited', **failure_details(exc))
+            await self._interrupt()
+        if hold['transcript'] is not None:
+            self.emit('assistant_transcript', item_id=item_id, text=hold['transcript'])
+        await self._release_behind(item_id)
+
+    async def _release_behind(self, item_id):
+        for later, hold in list(self.held.items()):
+            if hold.get('after') == item_id and later in self.held:
+                await self._release_hold(later, 'after_opener')
+
+    async def _drop_hold(self, item_id, *, preamble):
+        hold = self._pop_hold(item_id)
+        self.dropped_items.add(item_id)  # late audio or words of it are never played or recorded as said
+        self.discarded_items[item_id] = hold['response']
+        self.spoken_items.pop(item_id, None)
+        for entry in list(self.wake_context):
+            if entry.get('item_id') == item_id:
+                self.wake_context.remove(entry)  # stays in wake_assistant_items, so it is not re-added
+        if preamble:
+            self.emit('realtime_preamble_dropped', item_id=item_id, text=self.generated_text.get(item_id, ''))
+        if hold['response'] in self.completed_responses:
+            await self.truncate_discarded(item_id)
+        if preamble:
+            await self._release_behind(item_id)
+        else:  # an interruption or cancellation: what waits behind it goes too
+            for later, other in list(self.held.items()):
+                if other.get('after') == item_id and later in self.held:
+                    await self._drop_hold(later, preamble=False)
+
+    async def _settle_holds(self, response_id, *, next_item=None, next_is_call=False, cancelled=False):
+        """More output in the same reply (next_item) drops a narrating opener; the end of the reply plays it."""
+        for item_id in self._held_of(response_id):
+            if item_id == next_item or item_id not in self.held or self.held[item_id]['state'] == 'behind':
+                continue
+            if cancelled or response_id in self.cancelled:
+                await self._drop_hold(item_id, preamble=False)
+                continue
+            if next_item is None:
+                await self._release_hold(item_id, 'reply_ended')
+                continue
+            await self._judge_hold(item_id)
+            if item_id not in self.held:
+                continue
+            if self.held[item_id]['state'] == 'suspect' and item_id in self.final_transcripts:
+                await self._drop_hold(item_id, preamble=True)
+            elif next_is_call:
+                # Its words lag its audio; a tool call cannot reorder speech, so wait for its final words.
+                self.held[item_id]['followed'] = True
+            elif self.held[item_id]['state'] == 'suspect' and next_item is not None:
+                # A narrating opener whose final words are not in yet: the next spoken item waits behind it
+                # (never overtaking it) until it is dropped or played.
+                self.held[item_id]['followed'] = True
+                if next_item not in self.held:
+                    self.held[next_item] = {'response': response_id, 'chunks': [], 'bytes': 0, 'state': 'behind',
+                                            'audio_done': False, 'transcript': None, 'since': time.monotonic(),
+                                            'followed': False, 'after': item_id}
+                    self.held[next_item]['timer'] = asyncio.get_running_loop().create_task(
+                        self._hold_timer(next_item, self.held[next_item]))
+            else:  # its words are not known yet and it might be an answer: play it first
+                await self._release_hold(item_id, 'next_item_before_words')
 
     async def truncate_discarded(self, item_id):
         if item_id in self.discarded_items:

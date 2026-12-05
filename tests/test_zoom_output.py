@@ -33,6 +33,8 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
                 return 'Verified offline result'
         self.center = TaskCenter(TranscriptLedger(self.temp.name), Worker(), self.emit)
         self.agent = RealtimeAgent('unused', self.audio, self.center, self.emit, output_policy=self.policy)
+        # Playback tests send audio without its words; PreambleHoldTests cover the opener hold.
+        self.agent.hold_preambles = False
         async def send(message): self.sent.append(json.loads(message))
         self.agent.ws = SimpleNamespace(send=send)
         await self.audio.join()
@@ -446,3 +448,278 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
                                       'turn_id': turn, 'phase': 'commit', 'text': text})
             self.assertFalse(self.agent.awaiting_turn)
             self.assertEqual(self.policy.notifications_paused, turn == 'cancel')
+
+
+class PreambleHoldTests(unittest.IsolatedAsyncioTestCase):
+    """In meetings a reply's first spoken item is held until its opening words are known; a narrating opener
+    spoken on its own before more output (another message or a tool call) is dropped unheard."""
+    created, done, delta, finish, transcript = (ZoomOutputTests.created, ZoomOutputTests.done, ZoomOutputTests.delta,
+                                                ZoomOutputTests.finish, ZoomOutputTests.transcript)
+
+    async def asyncSetUp(self):
+        await ZoomOutputTests.asyncSetUp(self)
+        self.agent.hold_preambles = True
+
+    async def words(self, rid, item, text, done=False):
+        await self.agent.handle({'type': 'response.output_audio_transcript.done' if done else
+                                 'response.output_audio_transcript.delta', 'response_id': rid, 'item_id': item,
+                                 ('transcript' if done else 'delta'): text})
+
+    async def reply(self):
+        await self.transcript('Sparkie, is Hall B free on Friday?', 'ask')
+        await self.created('r1')
+
+    def said(self):
+        return [v['text'] for k, v in self.events if k == 'assistant_transcript']
+
+    async def test_an_answer_plays_as_soon_as_its_first_clause_is_known(self):
+        await self.reply()
+        await self.delta('r1', 'a')
+        self.assertNotIn('a', self.audio.outputs, 'held until the opening words are known')
+        await self.words('r1', 'a', '周五')
+        self.assertNotIn('a', self.audio.outputs)
+        await self.words('r1', 'a', '大厅B空着，')
+        self.assertIn('a', self.audio.outputs)
+        self.assertEqual(self.audio.outputs['a'].generated, 9600)
+        await self.delta('r1', 'a')
+        self.assertEqual(self.audio.outputs['a'].generated, 19200, 'later audio plays straight through')
+
+    async def test_a_narrating_opener_before_a_tool_call_is_dropped_unheard(self):
+        await self.reply()
+        await self.words('r1', 'a', '好的，我先查一下')
+        await self.delta('r1', 'a')
+        await self.words('r1', 'a', '。')
+        await self.words('r1', 'a', '好的，我先查一下。', done=True)
+        await self.finish('r1', 'a')
+        self.assertNotIn('a', self.audio.outputs)
+        await self.agent.handle({'type': 'response.output_item.added', 'response_id': 'r1',
+                                 'item': {'id': 'call', 'type': 'function_call'}})
+        await self.done('r1')
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertEqual(self.bridge.packets, [])
+        self.assertEqual([v['text'] for k, v in self.events if k == 'realtime_preamble_dropped'], ['好的，我先查一下。'])
+        self.assertEqual(self.said(), [], 'an unheard opener is not recorded as said')
+        self.assertTrue(any(m['type'] == 'conversation.item.truncate' and m['item_id'] == 'a' and
+                            m['audio_end_ms'] == 0 for m in self.sent))
+
+    async def test_an_opener_followed_by_another_spoken_item_is_dropped(self):
+        await self.reply()
+        await self.words('r1', 'a', "Let me check.")
+        await self.delta('r1', 'a')
+        await self.finish('r1', 'a')
+        await self.words('r1', 'a', "Let me check.", done=True)
+        await self.words('r1', 'b', 'Hall B is free on Friday.')
+        await self.delta('r1', 'b')
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertIn('b', self.audio.outputs, 'the second item is never held')
+
+    async def test_an_opener_that_is_the_whole_reply_still_plays(self):
+        await self.reply()
+        await self.words('r1', 'a', '好的。')
+        await self.delta('r1', 'a')
+        await self.words('r1', 'a', '好的。', done=True)
+        await self.finish('r1', 'a')
+        self.assertNotIn('a', self.audio.outputs)
+        await self.done('r1')
+        self.assertIn('a', self.audio.outputs)
+        self.assertTrue(self.audio.outputs['a'].finished)
+        self.assertEqual(self.said(), ['好的。'])
+
+    async def test_a_lead_in_followed_by_the_answer_in_the_same_item_plays_whole(self):
+        await self.reply()
+        await self.words('r1', 'a', '我先查了一下。')
+        await self.delta('r1', 'a')
+        self.assertNotIn('a', self.audio.outputs)
+        await self.words('r1', 'a', '周五大厅B空着。')
+        self.assertIn('a', self.audio.outputs)
+
+    async def test_an_interruption_discards_held_audio(self):
+        await self.reply()
+        await self.words('r1', 'a', '让我想想')
+        await self.delta('r1', 'a')
+        await self.transcript('Sparkie, stop', 'stop')
+        await self.done('r1')
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertEqual(self.bridge.packets, [])
+        self.assertEqual([k for k, v in self.events if k == 'realtime_preamble_dropped'], [])
+
+    async def tool_call(self, rid='r1'):
+        await self.agent.handle({'type': 'response.output_item.added', 'response_id': rid,
+                                 'item': {'id': 'call', 'type': 'function_call'}})
+
+    async def test_an_answer_after_a_colon_is_never_dropped(self):
+        await self.reply()
+        await self.words('r1', 'a', '我先说结论：周五大厅B空着。')
+        await self.delta('r1', 'a')
+        await self.tool_call()
+        self.assertIn('a', self.audio.outputs)
+        self.assertEqual([k for k, v in self.events if k == 'realtime_preamble_dropped'], [])
+
+    async def test_a_proposal_that_starts_like_an_opener_is_played(self):
+        await self.reply()
+        await self.words('r1', 'a', "Let's meet in Hall B.", done=True)
+        await self.delta('r1', 'a')
+        await self.tool_call()
+        self.assertIn('a', self.audio.outputs)
+
+    async def test_a_filler_that_starts_like_an_acknowledgement_is_dropped(self):
+        await self.reply()
+        await self.words('r1', 'a', '好问题，我先查一下。', done=True)
+        await self.delta('r1', 'a')
+        await self.tool_call()
+        self.assertNotIn('a', self.audio.outputs)
+
+    async def test_the_answer_after_an_opener_whose_words_lag_waits_behind_it(self):
+        await self.reply()
+        await self.words('r1', 'a', '好，我来把已经定下来的方案')
+        await self.delta('r1', 'a')
+        await self.finish('r1', 'a')
+        await self.delta('r1', 'b')
+        self.assertEqual(self.audio.outputs, {}, 'the answer never overtakes the undecided opener')
+        await self.words('r1', 'a', '好，我来把已经定下来的方案简短说清楚。', done=True)
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertIn('b', self.audio.outputs)
+        await self.delta('r1', 'b')
+        self.assertEqual(self.audio.outputs['b'].generated, 19200)
+
+    async def test_an_interruption_discards_an_opener_and_what_waits_behind_it(self):
+        await self.reply()
+        await self.words('r1', 'a', '让我想想')
+        await self.delta('r1', 'a')
+        await self.delta('r1', 'b')
+        self.assertIn('b', self.agent.held)
+        await self.transcript('Sparkie, stop', 'stop')
+        self.assertEqual(self.agent.held, {})
+        await self.done('r1')
+        self.assertEqual(self.audio.outputs, {})
+
+    async def test_an_english_opener_split_before_its_verb_is_still_held(self):
+        await self.reply()
+        await self.words('r1', 'a', 'I am going to quickly')
+        await self.delta('r1', 'a')
+        self.assertNotIn('a', self.audio.outputs)
+        await self.words('r1', 'a', ' check.')
+        await self.words('r1', 'a', 'I am going to quickly check.', done=True)
+        await self.tool_call()
+        self.assertNotIn('a', self.audio.outputs)
+
+    async def test_an_opener_that_turns_into_an_answer_plays_before_what_waited_behind_it(self):
+        await self.reply()
+        await self.words('r1', 'a', '我先说')
+        await self.delta('r1', 'a')
+        await self.delta('r1', 'b')
+        await self.words('r1', 'a', '我先说结论：周五大厅B空着。', done=True)
+        self.assertEqual(list(self.audio.outputs), ['a', 'b'])
+
+    async def test_an_undecided_item_is_played_before_the_next_one(self):
+        await self.reply()
+        await self.words('r1', 'a', 'Hall')
+        await self.delta('r1', 'a')
+        await self.delta('r1', 'b')
+        self.assertEqual(list(self.audio.outputs), ['a', 'b'])
+
+    async def test_a_bare_yes_before_a_tool_call_is_an_answer(self):
+        await self.reply()
+        await self.words('r1', 'a', 'Yes.', done=True)
+        await self.delta('r1', 'a')
+        await self.tool_call()
+        self.assertIn('a', self.audio.outputs)
+
+    def test_which_openings_count_as_narration(self):
+        from sparkie.realtime import preamble_verdict
+        for text in ('好的，我先查一下。', '我查一下。', '让我想想。', '好问题，我先查一下。', '稍等。', 'Let me check.',
+                     "Let's see.", 'Sure, let me look that up for you.', 'One sec.', '好的。', 'Yes, let me check.',
+                     '好，我先给你一个大概印象，价格和天气都用口语化的方式说清楚。', '我来快速帮你看看进度，再给你一个简短的状态说明。',
+                     'Okay, let me pull together a quick, clean list of everyone’s tasks.',
+                     'Let me walk through the key takeaway from that guidance.', 'Let me quickly share the key takeaway.'):
+            self.assertEqual(preamble_verdict(text, True), 'suspect', text)
+        for text in ("Let's meet in Hall B.", "Let's run the pilot on Friday.", '我先说结论：周五大厅B空着。',
+                     '我看大厅B不错。', 'Yes.', '可以。', "I'll send it to Bo now.", '我查了一下，周五大厅B空着。',
+                     '我先查一下。周五大厅B空着。',
+                     'Good question, Friday works.', '我先说结论，周五大厅B空着。', "I'm seeing a 12% increase.", 'Let me know if Friday works.', 'Let me check… Friday works.', 'Let me check... Friday works.',
+                     '马上就要下雨了。'):
+            self.assertEqual(preamble_verdict(text, True), 'release', text)
+        self.assertEqual(preamble_verdict('马上', False), 'suspect')
+        self.assertIsNone(preamble_verdict('马上就要下雨了', False), 'a filler that grows into more is undecided again')
+
+    async def test_audio_whose_words_are_unknown_is_played_not_dropped(self):
+        await self.reply()
+        await self.delta('r1', 'a')
+        await self.finish('r1', 'a')
+        await self.delta('r1', 'b')
+        self.assertIn('a', self.audio.outputs)
+        self.assertIn('b', self.audio.outputs)
+        self.assertTrue(self.audio.outputs['a'].finished)
+
+    async def test_a_reply_the_provider_cancelled_plays_none_of_its_held_audio(self):
+        await self.reply()
+        await self.words('r1', 'a', '我先查一下')
+        await self.delta('r1', 'a')
+        await self.words('r1', 'a', '我先查一下。', done=True)
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r1', 'status': 'cancelled'}})
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertEqual(self.said(), [])
+
+    async def test_a_dropped_opener_stays_unheard_and_out_of_the_wake_context(self):
+        await self.reply()
+        self.agent.wake_router = object()  # keeps a wake context of what Sparkie said
+        await self.words('r1', 'a', '让我查一下。')
+        await self.delta('r1', 'a')
+        self.assertTrue(any(e.get('item_id') == 'a' for e in self.agent.wake_context))
+        await self.words('r1', 'a', '让我查一下。', done=True)
+        await self.tool_call()
+        await self.delta('r1', 'a')  # a late chunk
+        await self.words('r1', 'a', '让我查一下。', done=True)  # repeated words
+        await self.done('r1')
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertEqual(self.said(), [])
+        self.assertFalse(any(e.get('item_id') == 'a' for e in self.agent.wake_context))
+
+    async def test_an_opener_whose_words_arrive_before_its_audio_is_still_held(self):
+        await self.reply()
+        await self.words('r1', 'a', 'Let me look that up.', done=True)
+        self.assertEqual(self.said(), [])
+        await self.delta('r1', 'a')
+        await self.tool_call()
+        await self.done('r1')
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertEqual(self.said(), [])
+
+    async def test_audio_without_words_is_held_only_briefly(self):
+        with patch('sparkie.realtime.PREAMBLE_WAIT_SECONDS', 0.05):
+            await self.reply()
+            for _ in range(7):
+                await self.delta('r1', 'a', bytes(12000))
+            self.assertNotIn('a', self.audio.outputs, 'audio arrives faster than real time; its length is no limit')
+            await asyncio.sleep(0.1)
+        self.assertIn('a', self.audio.outputs, 'after a short wait it plays even without its words')
+        self.assertEqual(self.audio.outputs['a'].generated, 84000)
+        self.assertEqual([v['reason'] for k, v in self.events if k == 'realtime_preamble_released'], ['too_long'])
+
+    async def test_an_opener_whose_final_words_come_after_the_tool_call_is_still_dropped(self):
+        await self.reply()
+        await self.words('r1', 'a', "Let me")
+        await self.delta('r1', 'a')
+        await self.finish('r1', 'a')
+        await self.tool_call()
+        self.assertNotIn('a', self.audio.outputs, 'finished audio does not mean its words are complete')
+        await self.words('r1', 'a', " check")
+        self.assertNotIn('a', self.audio.outputs)
+        await self.words('r1', 'a', "Let me check the fares.", done=True)
+        await self.done('r1')
+        self.assertNotIn('a', self.audio.outputs)
+        self.assertEqual([v['text'] for k, v in self.events if k == 'realtime_preamble_dropped'],
+                         ["Let me check the fares."])
+        self.assertEqual(self.said(), [])
+
+    async def test_an_answer_whose_final_words_come_after_the_tool_call_plays_in_full(self):
+        await self.reply()
+        await self.words('r1', 'a', '好的，我来看看')
+        await self.delta('r1', 'a')
+        await self.finish('r1', 'a')
+        await self.tool_call()
+        await self.words('r1', 'a', '好的，我来看看：周五大厅B空着。', done=True)
+        self.assertIn('a', self.audio.outputs)
+        self.assertTrue(self.audio.outputs['a'].finished)
+        self.assertEqual(self.said(), ['好的，我来看看：周五大厅B空着。'])
+

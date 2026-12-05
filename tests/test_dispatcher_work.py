@@ -71,6 +71,8 @@ SPAWN = {'action': 'spawn_worker', 'item': 'i1', 'title': 'Hall A capacity',
 
 
 class WorkModeTests(unittest.IsolatedAsyncioTestCase):
+    PROACTIVE = True  # most tests exercise the full action set; QuietModeTests cover the default
+
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.events = []
@@ -86,7 +88,7 @@ class WorkModeTests(unittest.IsolatedAsyncioTestCase):
 
         self.center = TaskCenter(TranscriptLedger(self.directory.name), self.worker, emit)
         self.dispatcher = Dispatcher(self.backend, self.items, MeetingTranscript(clock=lambda: 0.0), emit,
-                                     mode='work', tasks=self.center)
+                                     mode='work', tasks=self.center, proactive=self.PROACTIVE)
         self.dispatcher.start()
 
     async def asyncTearDown(self):
@@ -653,19 +655,27 @@ class ModeTests(unittest.TestCase):
         self.assertNotIn('spawn_worker', instructions_for('shadow'))
         self.assertIn('spawn_worker', instructions_for('work'))
         self.assertNotIn('{mode}', instructions_for('work') + instructions_for('shadow'))
+        quiet, proactive = instructions_for('work'), instructions_for('work', proactive=True)
+        for placeholder in ('{start_rule}', '{speak_rule}', '{speech_kinds}', '{work_actions}'):
+            self.assertNotIn(placeholder, quiet + proactive)
+        self.assertIn('"correction"', quiet)
+        self.assertIn('"kind": "result" | "correction"', quiet)
+        self.assertIn('"offer"', proactive.split('"kind":')[1].split('\n')[0])
+        self.assertIn('Never start work nobody asked for', quiet)
 
     def test_configured_work_mode(self):
         from sparkie.dispatcher_backends import configured_dispatcher
         with tempfile.TemporaryDirectory() as directory:
             center = object()
             dispatcher = configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'}, tasks=center)
-            self.assertEqual((dispatcher.mode, dispatcher.tasks), ('work', center))
+            self.assertEqual((dispatcher.mode, dispatcher.tasks, dispatcher.proactive), ('work', center, False))
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
+                                               {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_DISPATCHER_PROACTIVE': '1'},
+                                               tasks=center)
+            self.assertTrue(dispatcher.proactive)
             with self.assertRaises(ValueError):
                 configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'})
 
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class FakeVoice:
@@ -687,6 +697,7 @@ SPEAK = {'action': 'speak', 'item': 'i1', 'kind': 'info', 'message': 'Hall B is 
 
 class SpeakTests(unittest.IsolatedAsyncioTestCase):
     """The dispatcher's speak action: checked when asked, checked again before the voice talks."""
+    PROACTIVE = True
     asyncTearDown, kinds, seed = WorkModeTests.asyncTearDown, WorkModeTests.kinds, WorkModeTests.seed
 
     async def asyncSetUp(self):
@@ -799,3 +810,91 @@ class SpeakTests(unittest.IsolatedAsyncioTestCase):
         await self.ask(SPEAK, lines=('Bye.',))
         self.assertEqual(self.rejected(), ['no_voice'])
         self.assertEqual([f['reason'] for f in self.kinds('dispatcher_action_refused')], ['work_stopped'])
+
+
+class QuietModeTests(unittest.IsolatedAsyncioTestCase):
+    """The default dispatcher starts only work the room accepted and speaks only results and corrections."""
+    PROACTIVE = False
+    asyncTearDown, kinds, seed, spawn = (WorkModeTests.asyncTearDown, WorkModeTests.kinds, WorkModeTests.seed,
+                                         WorkModeTests.spawn)
+    ask, rejected = SpeakTests.ask, SpeakTests.rejected
+
+    async def asyncSetUp(self):
+        await WorkModeTests.asyncSetUp(self)
+        self.voice = FakeVoice()
+        self.dispatcher.voice = self.voice
+
+    def work_errors(self):
+        return [f['error'] for f in self.kinds('dispatcher_action_rejected') if f['action'] == 'spawn_worker']
+
+    async def test_an_accepted_offer_still_gets_its_worker(self):
+        await self.spawn()
+        self.assertEqual(self.worker.requests, [SPAWN['brief']])
+        self.assertEqual(self.worker.access, ['full'])
+
+    async def test_unrequested_research_is_refused(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        self.seed(OFFER)
+        await settle()
+        await self.backend.replies.put(actions(SPAWN))
+        await settle()
+        self.assertEqual(self.work_errors(), ['not_requested'])
+        self.assertEqual(self.worker.requests, [])
+        self.assertIsNone(self.items.get('i1').get('task'))
+
+    async def test_an_offer_nobody_answered_is_not_a_request(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        self.seed(OFFER, {'action': 'update', 'id': 'i1', 'said': 'Shall I look that up?', 'offer': True})
+        await settle()
+        await self.backend.replies.put(actions(SPAWN))
+        await settle()
+        self.assertEqual(self.work_errors(), ['not_requested'])
+
+    async def test_only_results_of_its_own_workers_and_corrections_are_spoken(self):
+        await self.ask({**SPEAK, 'kind': 'info'}, {**SPEAK, 'kind': 'offer'}, {**SPEAK, 'kind': 'question'},
+                       {**SPEAK, 'kind': 'result'}, seed=[NOTICED])
+        self.assertEqual(self.rejected(), ['invalid_kind', 'invalid_kind', 'invalid_kind', 'no_worker_result'])
+        self.assertEqual(self.voice.requests, [])
+        fix = {**SPEAK, 'kind': 'correction', 'message': 'Correction: Hall B seats 300, not 3,000.'}
+        await self.ask(fix, lines=('Okay.',))
+        self.assertEqual(self.rejected()[-1], 'nothing_to_correct', 'Sparkie has said nothing yet')
+        self.dispatcher.sparkie_line('Hall B seats 3,000.')
+        await self.ask({k: v for k, v in fix.items() if k != 'kind'}, lines=('Okay.',))
+        self.assertEqual(self.rejected()[-1], 'invalid_kind', 'the kind is never guessed')
+        await self.ask(fix, lines=('Great.',))
+        [request] = self.voice.requests
+        self.assertEqual((request.kind, request.message), ('correction', fix['message']))
+
+    async def test_a_correction_may_concern_a_direct_request(self):
+        self.dispatcher.sparkie_line('The caterer is booked for Thursday.')
+        await self.ask({**SPEAK, 'kind': 'correction', 'message': 'Correction: the caterer is booked for Friday.'},
+                       seed=[{**NOTICED, 'content': 'Book the caterer', 'origin': 'asked'}])
+        self.assertEqual(self.rejected(), [])
+        self.assertEqual(len(self.voice.requests), 1)
+
+    async def test_a_result_is_only_spoken_once_the_worker_finished(self):
+        await self.spawn()
+        await self.ask({**SPEAK, 'kind': 'result', 'message': 'Hall A seats 200.'}, lines=('So?',))
+        self.assertEqual(self.rejected(), ['no_worker_result'])
+
+    async def test_a_later_unanswered_offer_is_not_covered_by_an_earlier_yes(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        self.seed(OFFER, ACCEPT, {'action': 'update', 'id': 'i1', 'said': 'Shall I email the venue too?', 'offer': True})
+        await settle()
+        await self.backend.replies.put(actions(SPAWN))
+        await settle()
+        self.assertEqual(self.work_errors(), ['not_requested'])
+        self.assertFalse(self.dispatcher._may_need_worker('i1'))
+
+    async def test_a_result_of_its_own_worker_is_spoken(self):
+        await self.spawn()
+        self.worker.release.set()
+        await settle()
+        await self.backend.replies.put(actions({**SPEAK, 'kind': 'result', 'message': 'Hall A seats 200.'}))
+        await settle()
+        self.assertEqual(self.rejected(), [])
+        self.assertEqual(self.voice.requests[-1].kind, 'result')
+
+
+if __name__ == '__main__':
+    unittest.main()

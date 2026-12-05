@@ -243,7 +243,8 @@ def configured_dispatcher(directory, emit, env=None, tasks=None):
 
     Work mode also starts background workers through the given task center. Unset or "off"
     returns None, so the live session is unchanged. SPARKIE_DISPATCHER_DRAIN_SECONDS
-    (default 5) bounds how long shutdown waits for the last lines to be read.
+    (default 5) bounds how long shutdown waits for the last lines to be read. SPARKIE_DISPATCHER_PROACTIVE=1
+    lets it also start unrequested research and speak up with offers, questions and facts.
     """
     env = os.environ if env is None else env
     mode = env.get('SPARKIE_DISPATCHER') or 'off'
@@ -254,7 +255,8 @@ def configured_dispatcher(directory, emit, env=None, tasks=None):
     drain = float(env.get('SPARKIE_DISPATCHER_DRAIN_SECONDS') or 5)
     if not 0 <= drain <= 30:
         raise ValueError('SPARKIE_DISPATCHER_DRAIN_SECONDS must be between 0 and 30')
+    proactive = (env.get('SPARKIE_DISPATCHER_PROACTIVE') or '0') == '1'
     dispatcher = Dispatcher(configured_dispatcher_backend(env), ItemList(directory, emit), MeetingTranscript(), emit,
-                            mode=mode, tasks=tasks)
+                            mode=mode, tasks=tasks, proactive=proactive)
     dispatcher.drain_seconds = drain
     return dispatcher

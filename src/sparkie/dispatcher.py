@@ -40,7 +40,10 @@ WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model'},
                'message_worker': {'action', 'item', 'message'},
                'cancel_worker': {'action', 'item'},
                'speak': {'action', 'item', 'message', 'kind'}}
-SPEECH_KINDS = ('result', 'offer', 'question', 'info')
+SPEECH_KINDS = ('result', 'offer', 'question', 'info', 'correction')
+# Without proactive mode (the default since 2026-12-05, owner's choice) the dispatcher starts only work the room
+# accepted and speaks up only with such a result or to correct something Sparkie said.
+QUIET_SPEECH_KINDS = ('result', 'correction')
 MAX_SPEECH = 400
 SPEECH_GAP_SECONDS = 20.0     # at least this long between two things the dispatcher says unprompted
 SPEECH_EXPIRY_SECONDS = 60.0  # a request that finds no quiet moment by then is dropped
@@ -106,9 +109,7 @@ own task folder, but it cannot run commands or use integrations.
 - Requests addressed to Sparkie (origin "asked") are started by Sparkie's voice, never by you: it
   hands them to a worker itself, and the item then appears with owner Sparkie and a worker under
   "task". You may revise or cancel that worker when the room changes or withdraws the request.
-- Start a worker yourself only for a noticed item: when Sparkie offered and the room accepted, or
-  to look something up or prepare a draft for a need nobody is handling. Never start one for an
-  item a person owns.
+{start_rule}
 - Write a self-contained brief: the goal, the facts from the meeting it needs, constraints, and what
   to return. The title is a few words naming the deliverable.
 - Choose the worker's model to fit the job: "haiku" for a quick fact lookup, "sonnet" for ordinary
@@ -122,11 +123,10 @@ own task folder, but it cannot run commands or use integrations.
   under "task" means the document it made could not be published.
 - A voice hand-off opens its own item. If you already opened one for the same request, close yours
   as dropped and say it is handled by the other item.
-- Use speak to have Sparkie say something to the room unprompted: the result of a worker you started,
-  an offer to help ("offer"), a short question, or a fact the room is missing. Speak only when it
-  clearly helps now; silence is the default. Give the content in one or two short sentences in the
+{speak_rule} Give the content in one or two short sentences in the
   meeting's language; the voice words it and talks only when the room is quiet. Never speak about an
-  item a person owns or one asked of Sparkie directly (the voice reports those itself), never repeat
+  item a person owns, nor about one asked of Sparkie directly except to correct it (the voice reports
+  those itself), never repeat
   something Sparkie already said, and never repeat an offer the room declined. Each item shows your
   latest request under "speech": queued, handed_to_voice (its words then appear as a Sparkie line;
   record them with said as usual), or not_delivered with a reason. Only one request waits at a time."""
@@ -136,13 +136,30 @@ WORK_ACTION_FORMATS = """
  optional "model": "haiku" | "sonnet" | "opus" | "fable"}
 {"action": "message_worker", "item": "<item id>", "message": "<complete revised brief>"}
 {"action": "cancel_worker", "item": "<item id>"}
-{"action": "speak", "item": "<item id>", "kind": "result" | "offer" | "question" | "info", "message": "<what Sparkie should tell the room>"}"""
+{"action": "speak", "item": "<item id>", "kind": {speech_kinds}, "message": "<what Sparkie should tell the room>"}"""
+
+PROACTIVE_START = """- Start a worker yourself only for a noticed item: when Sparkie offered and the room accepted, or
+  to look something up or prepare a draft for a need nobody is handling. Never start one for an
+  item a person owns."""
+QUIET_START = """- Start a worker yourself only for a noticed item where Sparkie offered to do it and the room
+  accepted. Never start work nobody asked for, and never for an item a person owns."""
+PROACTIVE_SPEAK = """- Use speak to have Sparkie say something to the room unprompted: the result of a worker you started,
+  an offer to help ("offer"), a short question, a fact the room is missing, or a correction of something
+  Sparkie said that is wrong ("correction"). Speak only when it clearly helps now; silence is the default."""
+QUIET_SPEAK = """- Use speak only for two things: the result of a worker you started ("result"), or a correction
+  ("correction") when something Sparkie said is clearly wrong, such as a miscalculated number, a misheard
+  name or a claim a finished result contradicts. Do not offer help, ask questions or add facts unprompted;
+  silence is the default."""
 
 
-def instructions_for(mode):
+def instructions_for(mode, proactive=False):
     work = mode == 'work'
-    return INSTRUCTIONS.replace('{mode}', WORK_MODE if work else SHADOW_MODE).replace(
-        '{work_actions}', WORK_ACTION_FORMATS if work else '')
+    kinds = SPEECH_KINDS if proactive else QUIET_SPEECH_KINDS
+    work_mode = WORK_MODE.replace('{start_rule}', PROACTIVE_START if proactive else QUIET_START).replace(
+        '{speak_rule}', PROACTIVE_SPEAK if proactive else QUIET_SPEAK)
+    formats = WORK_ACTION_FORMATS.replace('{speech_kinds}', ' | '.join(f'"{k}"' for k in kinds))
+    return INSTRUCTIONS.replace('{mode}', work_mode if work else SHADOW_MODE).replace(
+        '{work_actions}', formats if work else '')
 
 
 def _normalized(text):
@@ -285,14 +302,16 @@ def parse_reply(reply):
 
 
 class Dispatcher:
-    def __init__(self, backend, items, transcript, emit, *, mode='shadow', tasks=None, clock=time.monotonic):
+    def __init__(self, backend, items, transcript, emit, *, mode='shadow', tasks=None, clock=time.monotonic,
+                 proactive=False):
         if mode not in MODES:
             raise ValueError('dispatcher mode must be shadow or work')
         if mode == 'work' and tasks is None:
             raise ValueError('work mode needs a task center')
         self.backend, self.items, self.transcript, self.emit = backend, items, transcript, emit
         self.mode, self.tasks, self.clock = mode, tasks, clock
-        self.instructions = instructions_for(mode)
+        self.proactive = proactive
+        self.instructions = instructions_for(mode, proactive)
         self.task_items = {}   # task id -> item id, for every worker this dispatcher started
         self.item_tasks = {}   # item id -> task id of its current worker
         self.task_records = {}  # task id -> the full task record shown on the item
@@ -435,7 +454,8 @@ class Dispatcher:
     def _may_need_worker(self, item_id):
         item = self.items.get(item_id)
         return (item is not None and item_id not in self.item_tasks and item['status'] not in CLOSED
-                and item['owner'] != 'person' and item['origin'] != 'asked')
+                and item['owner'] != 'person' and item['origin'] != 'asked'
+                and (self.proactive or self._requested(item)))
 
     def _apply(self, action, upto):
         kind = action.get('action') if isinstance(action, dict) else None
@@ -497,6 +517,8 @@ class Dispatcher:
                     # Direct requests have one owner, the voice hand-off, so one spoken request can
                     # never start two workers however the two paths are timed.
                     raise ItemError('voice_owns_requests')
+                if not self.proactive and not self._requested(item):
+                    raise ItemError('not_requested')  # only work the room accepted
                 brief = _text(action.get('brief'), MAX_BRIEF, 'brief', single_line=False)
                 title = _text(action.get('title'), MAX_TITLE, 'title')
                 model = action.get('model')
@@ -660,6 +682,12 @@ class Dispatcher:
             self._link(item_id, task_id, brief=request, revision=revision)
 
     @staticmethod
+    def _requested(item):
+        """Without proactive mode, work needs a request: Sparkie's latest offer on the item was accepted."""
+        offers = [said for said in item.get('said') or [] if said.get('offer')]
+        return bool(offers) and offers[-1].get('response') == 'accepted'
+
+    @staticmethod
     def _access(item):
         """The runtime, not the brief, limits what unrequested work can touch. The room's latest
         answer to an offer from Sparkie decides; with no answer, only a direct request gets full access."""
@@ -722,7 +750,7 @@ class Dispatcher:
             return 'item_done'  # settled meanwhile: nothing left to offer or ask; a result may still be told
         if item['owner'] == 'person':
             return 'item_owned_by_person'
-        if item['origin'] == 'asked':
+        if item['origin'] == 'asked' and kind != 'correction':
             return 'voice_owns_requests'  # the voice reports what it was asked, so nothing is said twice
         if kind == 'offer' and any(said.get('offer') and said.get('response') == 'declined'
                                    for said in item.get('said') or []):
@@ -739,9 +767,14 @@ class Dispatcher:
         if self.voice is None:
             raise ItemError('no_voice')
         message = _text(action.get('message'), MAX_SPEECH, 'message', single_line=False)
-        kind = action.get('kind', 'info')
-        if kind not in SPEECH_KINDS:
+        kind = action.get('kind', 'info' if self.proactive else None)
+        if kind not in (SPEECH_KINDS if self.proactive else QUIET_SPEECH_KINDS):
             raise ItemError('invalid_kind')
+        if not self.proactive and kind == 'result' and (
+                item['id'] not in self.item_tasks or (item.get('task') or {}).get('status') != 'completed'):
+            raise ItemError('no_worker_result')  # only the finished result of a worker this dispatcher started
+        if kind == 'correction' and not any(line['kind'] == 'sparkie' for line in self.transcript.lines):
+            raise ItemError('nothing_to_correct')
         item_id = item['id']
         if len(self.transcript) > upto:
             # The room said more while the model decided; it must decide again with those lines.
