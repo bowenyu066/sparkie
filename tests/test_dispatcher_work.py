@@ -895,6 +895,24 @@ class QuietModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rejected(), [])
         self.assertEqual(self.voice.requests[-1].kind, 'result')
 
+    async def test_queued_result_is_dropped_when_a_new_worker_replaces_it(self):
+        await self.spawn()
+        self.worker.release.set()
+        await settle()
+        await self.backend.replies.put(actions({**SPEAK, 'kind': 'result', 'message': 'Hall A seats 200.'}))
+        await settle()
+        [request] = self.voice.requests
+        self.assertIsNone(request.check())
+
+        old_task = self.dispatcher.item_tasks[request.item_id]
+        self.worker.release.clear()
+        self.dispatcher.human_line('Bo', 'Please confirm the capacity with facilities.')
+        await settle()
+        await self.backend.replies.put(actions({**SPAWN, 'brief': 'Confirm the new capacity with facilities.'}))
+        await settle()
+        self.assertNotEqual(old_task, self.dispatcher.item_tasks[request.item_id])
+        self.assertEqual(request.check(), 'worker_result_superseded')
+
 
 if __name__ == '__main__':
     unittest.main()

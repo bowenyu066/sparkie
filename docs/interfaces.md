@@ -376,8 +376,8 @@ cancels the workers and links each one to its item.
   whether to say them (below). Voice-started results are announced as before. Every finished worker
   wakes the dispatcher, which sees the result under the item's `task`. Dropping an item stops its worker.
 - **Speaking.** `{"action": "speak", "item", "kind": result|offer|question|info, "message"}` asks the
-  voice to say something unprompted. Code checks it twice. When the model asks: no line arrived
-  during the call (`not_caught_up`), the item is not dropped, not owned by a person, not a direct
+  voice to say something unprompted. Code checks requests when queued and before delivery. When the
+  model asks: no line arrived during the call (`not_caught_up`), the item is not dropped, not owned by a person, not a direct
   request (the voice reports those), not a declined offer again, not words already said, only one
   request waiting (`speech_pending`; a newer one for the same item replaces it), and at least
   20 s since the last unprompted speech (`too_soon`). Right before the voice talks: the same item
@@ -385,7 +385,9 @@ cancels the workers and links each one to its item.
   under 60 s old. The voice then speaks only when no wake decision is pending, nobody is talking,
   0.75 s of quiet has passed, it is not muted, and no direct-request result is waiting. It words the
   message itself and may stay silent if the moment has passed. The item shows the outcome under
-  `speech`; an undelivered request wakes the dispatcher.
+  `speech`; an undelivered request wakes the dispatcher. A worker result stays tied to the worker
+  that produced it. If a new worker takes over the item, the earlier announcement is discarded with
+  `worker_result_superseded`.
 - **Shutdown.** Worker actions stop as soon as the meeting ends, before the task center closes.
 - Replays have no live voice, so a scripted Sparkie line may carry `"handoff": {"request", "title"}`;
   `--mode work` uses dry workers by default (`--worker claude` runs real ones) and a stand-in voice that

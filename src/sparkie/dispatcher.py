@@ -770,12 +770,13 @@ class Dispatcher:
         kind = action.get('kind', 'info' if self.proactive else None)
         if kind not in (SPEECH_KINDS if self.proactive else QUIET_SPEECH_KINDS):
             raise ItemError('invalid_kind')
-        if not self.proactive and kind == 'result' and (
-                item['id'] not in self.item_tasks or (item.get('task') or {}).get('status') != 'completed'):
+        item_id = item['id']
+        task_id = self.item_tasks.get(item_id) if kind == 'result' else None
+        if kind == 'result' and (task_id is not None or not self.proactive) and (
+                self.task_records.get(task_id, {}).get('status') != 'completed'):
             raise ItemError('no_worker_result')  # only the finished result of a worker this dispatcher started
         if kind == 'correction' and not any(line['kind'] == 'sparkie' for line in self.transcript.lines):
             raise ItemError('nothing_to_correct')
-        item_id = item['id']
         if len(self.transcript) > upto:
             # The room said more while the model decided; it must decide again with those lines.
             self.poke(f'new lines arrived while you decided to speak about item {item_id}; decide again')
@@ -801,7 +802,7 @@ class Dispatcher:
         self.speech_serial += 1
         request = SpeechRequest(f's{self.speech_serial}', item_id, message, kind, now + SPEECH_EXPIRY_SECONDS,
                                 check=None, done=None)
-        request.check = lambda: self._delivery_check(request)
+        request.check = lambda: self._delivery_check(request, task_id)
         request.done = lambda status, reason=None: self._speech_done(request, status, reason)
         try:
             accepted = self.voice.queue_speech(request)
@@ -813,7 +814,7 @@ class Dispatcher:
         self._set_speech(request, 'queued')
         self.emit('dispatcher_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind)
 
-    def _delivery_check(self, request):
+    def _delivery_check(self, request, task_id):
         """The voice asks right before it talks: None to go, 'wait' for not yet, else a reason to drop."""
         if self.pending_speech is not request:
             return 'withdrawn'
@@ -824,6 +825,8 @@ class Dispatcher:
         reason = self._speech_blocker(request.item_id, request.kind, request.message)
         if reason:
             return reason
+        if task_id is not None and self.item_tasks.get(request.item_id) != task_id:
+            return 'worker_result_superseded'
         if not self.idle:
             return 'wait'  # lines the dispatcher has not read yet might change its mind
         if self.last_speech_at is not None and self.clock() - self.last_speech_at < SPEECH_GAP_SECONDS:
