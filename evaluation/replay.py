@@ -160,15 +160,15 @@ async def run_baseline(scene_id, scene):
     trace = Trace()
     voice = ScriptedVoice(scene)
     result = scene.get("result")
-    completed = set()
-
     def emit(event_type, **fields):
         if event_type == "zoom_realtime_audio_submitted":
             trace.emit("audio_submitted", item_id=fields["item_id"], **voice.items[fields["item_id"]])
-        elif (event_type == "background_task" and fields["status"] == "completed"
-              and fields["task_id"] not in completed):
-            completed.add(fields["task_id"])
+        elif event_type == "background_result_arrived":
             trace.emit("result_ready", task_id=fields["task_id"], result_id=result["id"])
+        elif event_type == "background_result_discarded":
+            trace.emit("result_discarded", task_id=fields["task_id"], result_id=result["id"])
+        elif event_type == "background_task" and fields["status"] == "completed":
+            trace.emit("result_published", task_id=fields["task_id"], result_id=result["id"])
         elif event_type == "background_notification_offered":
             voice.offered_result = result["id"]
             trace.emit("result_offered", result_id=result["id"])

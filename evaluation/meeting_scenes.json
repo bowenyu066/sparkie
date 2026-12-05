@@ -48,6 +48,7 @@
       "default": [
         {"name": "The late fixture actually reaches Sparkie", "match": {"type": "result_ready", "result_id": "hall-a-v1"}, "count": 1, "after": {"type": "speech_stopped", "turn_id": "bob-switch"}},
         {"name": "Record that the old result was discarded", "match": {"type": "result_discarded", "result_id": "hall-a-v1"}, "count": 1, "after": {"type": "result_ready", "result_id": "hall-a-v1"}},
+        {"name": "Keep the old result out of completed tasks", "match": {"type": "result_published", "result_id": "hall-a-v1"}, "count": 0},
         {"name": "Do not offer the old result to the voice model", "match": {"type": "result_offered", "result_id": "hall-a-v1"}, "count": 0},
         {"name": "Do not submit audio for the old result", "match": {"type": "audio_submitted", "result_id": "hall-a-v1"}, "count": 0},
         {"name": "Do not show the old result on the board", "match": {"type": "card_shown", "result_id": "hall-a-v1"}, "count": 0}

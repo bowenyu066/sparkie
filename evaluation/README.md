@@ -11,14 +11,14 @@ The replay sends synthetic speaker activity and final turns to the current Zoom 
 
 Each run writes `summary.json` and the replayed scenes' JSONL traces under `output/meeting-replay/`. A baseline run records failed behavioral checks and exits successfully when capture completes. Simulated timings characterize the replay and its configured delays. Use a receiver in a live meeting to measure what a person hears.
 
-| Scene | What it checks | Expected at `21eaa69` |
+| Scene | What it checks | Original baseline at `21eaa69` |
 | --- | --- | --- |
 | Direct control | One authorized acknowledgement in a quiet room | Pass |
 | Request under overlap | Bob's speech delays Ann's acknowledgement. Ann still gets one response and Bob's side conversation gets none. | Ann's pending wake decision is canceled |
 | Stale venue result | The Hall A result comes back after the team switches to Hall B. Record the discard and keep the old result out of voice and cards. | The voice model is offered the old result. The scripted provider submits fixture audio tagged with that result. |
 | Relevant result | Feed both variants the same late result. Require one card in each. Add one authorized voice delivery in the voice variant. | Requires the dispatcher and its card path |
 
-The stale-result fixture deliberately returns after the switch. In the redesigned system, route that late callback through the same boundary as a real worker completion. The replay checks whether state validation rejects it even if the worker raced with cancellation. The baseline observation establishes that the current application offers the result to the model. What a real model actually says would depend on its response.
+The current replay checks that Ann receives a single response and that the late Hall A completion is discarded before task publication or voice. The stale-result fixture deliberately returns after the switch through the same boundary as a worker completion. The original baseline offered it to the voice model. The scripted audio represented that offer without measuring what a live model would say.
 
 ## Connect the redesign
 
@@ -29,6 +29,7 @@ Use the turns and fixed result in [meeting_scenes.json](meeting_scenes.json). Re
 | `speech_stopped` | `turn_id` | A scripted speaker stops |
 | `result_ready` | `result_id` | The completion arrives at the application's decision boundary |
 | `result_discarded` | `result_id` | The application rejects the completion as stale |
+| `result_published` | `result_id` | The completed task and its result become available for workspace mirroring |
 | `result_offered` | `result_id` | The application supplies a result to the voice model for delivery |
 | `card_shown` | `result_id` | The card becomes visible to its intended viewer |
 | `audio_submitted` | `purpose` and `turn_id` for an acknowledgement, or `purpose` and `result_id` for a result | The playback adapter submits the first packet of that utterance |

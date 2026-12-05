@@ -391,6 +391,15 @@ cancels the workers and links each one to its item.
   `--mode work` uses dry workers by default (`--worker claude` runs real ones) and a stand-in voice that
   says a speak request word for word after 0.75 s of quiet.
 
+A dispatcher announcement is checked again before its first playable PCM enters the playback queue,
+including after the preamble hold. If the item is now ineligible or the dispatcher needs to catch up,
+the audio is discarded and the dispatcher receives a delivery outcome.
+
+An explicit final Zoom turn such as “drop the Hall A check” or “switch from Hall A to Hall B” can
+invalidate the active revision of a uniquely identified task. TaskCenter checks revision and
+cancellation state before publishing a completion or artifact, including after materialization.
+This local check handles explicit English scope changes. The dispatcher continues to handle contextual changes.
+
 ### Speech to text
 
 `SPARKIE_STT=openai` (default) transcribes with an OpenAI Realtime transcription session

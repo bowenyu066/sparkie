@@ -582,6 +582,8 @@ class RealtimeAgent:
             if identifier in self.output_policy.seen:
                 return
             self.output_policy.seen.add(identifier)
+            if hasattr(self.tasks, 'supersede_zoom_results'):
+                self.tasks.supersede_zoom_results(record['text'])
             if self.participant_input:
                 # Include ordinary discussion and words spoken during playback. Mixed
                 # audio is silenced for this mode, so there is one authoritative input.
@@ -1104,6 +1106,8 @@ class RealtimeAgent:
                     self.external_turn = None
                     self.awaiting_turn = False
                     self.last_user_stop = time.monotonic()
+                    if self.output_policy is not None and hasattr(self.tasks, 'supersede_zoom_results'):
+                        self.tasks.supersede_zoom_results(text)
                     await self.send({'type': 'conversation.item.create', 'item': {'type': 'message',
                         'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}})
                     self.emit('human_turn_committed', turn_id=turn_id, source='human', text=text)
@@ -1241,7 +1245,11 @@ class RealtimeAgent:
             if event.get('response_id') not in self.cancelled and not self.awaiting_turn:
                 pcm = base64.b64decode(event['delta'], validate=True)
                 await self._settle_holds(event.get('response_id'), next_item=event['item_id'])
+                if event.get('response_id') in self.cancelled:
+                    return
                 if await self._hold_audio(event['item_id'], event.get('response_id'), pcm):
+                    return
+                if not await self._allow_dispatcher_audio(event.get('response_id')):
                     return
                 self.speaking_item = event['item_id']
                 try:
@@ -1534,6 +1542,8 @@ class RealtimeAgent:
             hold['state'] = 'suspect' if verdict == 'suspect' else 'wait'
 
     async def _release_hold(self, item_id, reason):
+        if not await self._allow_dispatcher_audio(self.held[item_id]['response']):
+            return
         hold = self._pop_hold(item_id)
         self.emit('realtime_preamble_released', item_id=item_id, reason=reason,
                   held_ms=round((time.monotonic() - hold['since']) * 1000))
@@ -1649,6 +1659,22 @@ class RealtimeAgent:
         before = len(self.speech_requests)
         self.speech_requests = [r for r in self.speech_requests if r.request_id != request_id]
         return len(self.speech_requests) < before
+
+    async def _allow_dispatcher_audio(self, response_id):
+        """Recheck an announcement while the first playable audio is still local."""
+        answering = self.answering
+        if (answering is None or answering['response'] != response_id or answering['items']
+                or answering.get('speech') is None):
+            return True
+        request = answering['speech']
+        verdict = request.check()
+        if verdict is None:
+            return True
+        self.answering = None
+        request.done('not_delivered', 'context_changed_before_audio' if verdict == 'wait' else verdict)
+        await self._interrupt(reason='dispatcher_speech_invalidated')
+        self.awaiting_turn = self.user_speaking or self.external_turn is not None
+        return False
 
     async def _dispatcher_speech(self):
         """One step for the oldest dispatcher request: drop it, keep waiting, or speak it now.

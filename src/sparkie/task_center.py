@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .task_workers import CodexTaskWorker, DevinTaskWorker, configured_task_worker
 from .task_artifacts import materialize_result
+from .task_scope import obsolete_references, refers_to_job
 
 
 class TranscriptLedger:
@@ -110,6 +111,20 @@ class TaskCenter:
         self.jobs[task_id]['zoom_output_origin'] = 'addressed_turn'
         self._save(self.jobs[task_id])
 
+    def supersede_zoom_results(self, text):
+        """Revise delivery eligibility as soon as a final explicit scope change arrives."""
+        for reference in obsolete_references(text):
+            matching = [job for job in self.jobs.values()
+                        if (job.get('zoom_output_origin') == 'addressed_turn' or job.get('announce') is False)
+                        and job['status'] in ('queued', 'running') and refers_to_job(reference, job)]
+            if len(matching) != 1:
+                continue
+            job = matching[0]
+            revision = job.get('revision', 0)
+            if job.get('superseded_revision') != revision:
+                job['superseded_revision'] = revision
+                self._save(job)
+
     def offer_announcements(self, task_ids):
         offers = []
         for task_id in task_ids:
@@ -192,13 +207,20 @@ class TaskCenter:
         except asyncio.CancelledError:
             job['status'] = 'cancelled'
         except Exception as exc:
-            job.update(status='failed', error_type=type(exc).__name__)
+            if job['status'] == 'cancelled' or job.get('superseded_revision') == job.get('revision', 0):
+                job['status'] = 'cancelled'
+            else:
+                job.update(status='failed', error_type=type(exc).__name__)
         finally:
             job['finished_at'] = time.time()
             self._save(job)
 
     async def _run_worker(self, job):
         async with self.semaphore:
+            revision = job.get('revision', 0)
+            if job['status'] != 'queued' or job.get('superseded_revision') == revision:
+                job['status'] = 'cancelled'
+                return
             chosen = job.get('requested_model') if getattr(self.worker, 'supports_model', False) else None
             job.update(status='running', started_at=time.time(),
                        backend=getattr(self.worker, 'backend', 'unknown'),
@@ -211,23 +233,39 @@ class TaskCenter:
             if chosen:
                 extra['model'] = chosen
             if getattr(self.worker, 'supports_updates', False):
-                job['result'] = await self.worker.run_with_progress(
+                result = await self.worker.run_with_progress(
                     job['request'], job['snapshot'], progress, updates=self.updates[job['task_id']],
-                    initial_revision=job.get('revision', 0), **extra)
+                    initial_revision=revision, **extra)
             elif hasattr(self.worker, 'run_with_progress'):
-                job['result'] = await self.worker.run_with_progress(job['request'], job['snapshot'], progress, **extra)
+                result = await self.worker.run_with_progress(job['request'], job['snapshot'], progress, **extra)
             else:
-                job['result'] = await self.worker.run(job['request'], job['snapshot'])
+                result = await self.worker.run(job['request'], job['snapshot'])
+            job['updates_closed'] = True
+            # Some adapters consume updates without emitting an applied_revision progress event.
+            if self.updates[job['task_id']].empty():
+                revision = job.get('revision', revision)
+            revision = job.get('applied_revision', revision)
+            self.emit('background_result_arrived', task_id=job['task_id'], revision=revision)
+            if self._discard_stale_result(job, revision):
+                return
             # Research work may write only in its own task folder, so it may publish a document only
             # from there; reading any path it names would let it push other workspace files to the meeting.
-            if job.get('access') != 'research':
-                job.update(await asyncio.to_thread(materialize_result, job['result'],
-                                                   getattr(self.worker, 'workspace', Path.cwd())))
-            elif job.get('output_directory'):
-                job.update(await asyncio.to_thread(materialize_result, job['result'],
-                                                   getattr(self.worker, 'workspace', Path.cwd()),
-                                                   roots=[job['output_directory']]))
-            job['status'] = 'completed'
+            research = job.get('access') == 'research'
+            materialized = {'result': result}
+            if not research or job.get('output_directory'):
+                roots = {'roots': [job['output_directory']]} if research else {}
+                materialized = await asyncio.to_thread(materialize_result, result,
+                                                       getattr(self.worker, 'workspace', Path.cwd()), **roots)
+            if not self._discard_stale_result(job, revision):
+                job.update(materialized, status='completed')
+
+    def _discard_stale_result(self, job, revision):
+        if (job['status'] == 'running' and job.get('revision', 0) == revision
+                and job.get('superseded_revision') != revision):
+            return False
+        job['status'] = 'cancelled'
+        self.emit('background_result_discarded', task_id=job['task_id'], revision=revision)
+        return True
 
     def status(self, task_id):
         job = self.jobs.get(task_id)
