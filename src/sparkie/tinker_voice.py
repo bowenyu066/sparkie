@@ -9,7 +9,7 @@ import wave
 
 import httpx
 
-from .providers import ProviderError
+from .providers import ProviderError, failure_details
 from .realtime import RealtimeAgent, session_config
 
 
@@ -70,6 +70,8 @@ class TinkerVoiceAgent(RealtimeAgent):
         self.tool_results = {}
         self.notes = []
         self.follow_up_notes = []
+        self.retry_at = 0.0
+        self.retry_delay = 1.0
         config = session_config(model, meeting_mode=output_policy is not None)['session']
         self.instructions = config['instructions']
         self.chat_tools = [
@@ -158,10 +160,11 @@ class TinkerVoiceAgent(RealtimeAgent):
                 raise TypeError
             return reply
         except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
             code = {
                 400: 'invalid_request_error', 401: 'invalid_api_key', 402: 'insufficient_quota',
                 403: 'invalid_api_key', 404: 'model_not_found', 429: 'rate_limit_exceeded',
-            }.get(exc.response.status_code, 'server_error')
+            }.get(status, 'server_error' if status >= 500 else 'invalid_request_error')
             raise ProviderError('tinker_response_failed', provider_code=code) from None
         except httpx.RequestError:
             raise ProviderError('tinker_unreachable') from None
@@ -169,8 +172,13 @@ class TinkerVoiceAgent(RealtimeAgent):
             raise ProviderError('tinker_invalid_response') from None
 
     async def _respond(self, response_id, messages, notes):
+        loop = asyncio.get_running_loop()
         try:
+            delay = self.retry_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
             reply = await self._complete(messages)
+            self.retry_at, self.retry_delay = 0.0, 1.0
             assistant = {'role': 'assistant', 'content': None}
             if isinstance(reply.get('reasoning_content'), str):
                 assistant['reasoning_content'] = reply['reasoning_content']
@@ -181,7 +189,17 @@ class TinkerVoiceAgent(RealtimeAgent):
                 await self._speak(response_id, assistant)
             self._event('response.done', response={'id': response_id, 'status': 'completed'})
         except Exception as exc:
-            self.events.put_nowait(exc)
+            retryable = isinstance(exc, ProviderError) and (
+                str(exc) == 'tinker_unreachable' or exc.provider_code in ('rate_limit_exceeded', 'server_error'))
+            if retryable:
+                # Let the existing cancellation path defer task results and
+                # decide whether the addressed turn is still safe to answer.
+                self.retry_at = loop.time() + self.retry_delay
+                self.retry_delay = min(8.0, self.retry_delay * 2)
+                self.emit('tinker_reply_deferred', response_id=response_id, **failure_details(exc))
+                self._event('response.done', response={'id': response_id, 'status': 'cancelled'})
+            else:
+                self.events.put_nowait(exc)
 
     def _queue_tools(self, response_id, tool_calls, assistant, notes):
         # Publish the complete set only after validating every call. Keep the

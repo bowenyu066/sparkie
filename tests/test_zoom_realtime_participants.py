@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 from sparkie import realtime_session
 from sparkie.contracts import TranscriptEvent, SpeechActivity
+from sparkie.participant_stt import ParticipantEars
 from sparkie.zoom_audio import ZoomMacAudioMeeting
 from sparkie.providers import ProviderError
 from test_zoom_audio import packet
@@ -92,6 +93,7 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(realtime_session, 'RealtimeAgent', Agent if voice_provider == 'openai' else None), \
                      patch.object(realtime_session, 'TinkerVoiceAgent', Agent), \
                      patch.object(realtime_session, 'macos_tts_available', return_value=True), \
+                     patch('sparkie.participant_stt.ParticipantEars', wraps=ParticipantEars) as participant_ears, \
                      patch.object(realtime_session, 'DeepgramEars', Ears), \
                      patch.object(realtime_session, 'SemanticTurnEars', SemanticEars), \
                      patch.object(realtime_session, 'configured_task_worker', return_value=Worker()), \
@@ -124,6 +126,8 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config['input_mode'], 'per_participant')
         self.assertEqual(config['sample_rate'], 32000)
         self.assertEqual(config['turn_detection'], turn_detection)
+        self.assertEqual(participant_ears.call_args.kwargs['continuous_silence'],
+                         voice_provider == 'tinker' or turn_detection == 'semantic_vad')
         if provider_failure:
             self.assertEqual(degraded, [True])
             self.assertTrue(any(e['type']=='transcript_degraded' for e in events))

@@ -116,3 +116,16 @@ class TinkerVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details['provider'], 'tinker')
         self.assertEqual(details['provider_code'], 'invalid_api_key')
         self.assertNotIn('private', json.dumps(details))
+
+    async def test_rate_limited_turn_does_not_disconnect_voice(self):
+        self.replies.put_nowait((429, {'error': {'message': 'retry later'}}))
+        await self.human_turn('First question.')
+        deferred = await self.event('tinker_reply_deferred')
+        self.assertEqual(deferred['provider_code'], 'rate_limit_exceeded')
+        self.assertEqual((await self.event('realtime_response_done'))['status'], 'cancelled')
+        self.assertFalse(self.runner.done())
+
+        self.reply(content='The next reply.')
+        await self.human_turn('Next question.', 'human-2')
+        transcript = await self.event('assistant_transcript')
+        self.assertEqual(transcript['text'], 'The next reply.')

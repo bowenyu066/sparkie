@@ -230,7 +230,7 @@ async def run(args):
             participant_ears,
             speaker_name=audio.meeting.speaker_name, is_self=audio.meeting.is_self,
             max_streams=int(os.getenv('SPARKIE_ZOOM_MAX_STT_STREAMS') or '32'), on_event=emit,
-            speech_events=True, continuous_silence=semantic, idle_seconds=15 if semantic else 1.5,
+            speech_events=True, continuous_silence=semantic or tinker, idle_seconds=15 if semantic else 1.5,
             sound_onsets=tinker)
         ears.on_ready = dg_ready.set  # Router readiness; connections open when a participant speaks.
     queues = [asyncio.Queue(maxsize=150), asyncio.Queue(maxsize=150)]
