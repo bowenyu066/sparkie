@@ -631,7 +631,8 @@ class PreambleHoldTests(unittest.IsolatedAsyncioTestCase):
                      "Let's see.", 'Sure, let me look that up for you.', 'One sec.', '好的。', 'Yes, let me check.',
                      '好，我先给你一个大概印象，价格和天气都用口语化的方式说清楚。', '我来快速帮你看看进度，再给你一个简短的状态说明。',
                      'Okay, let me pull together a quick, clean list of everyone’s tasks.',
-                     'Let me walk through the key takeaway from that guidance.', 'Let me quickly share the key takeaway.'):
+                     'Let me walk through the key takeaway from that guidance.', 'Let me quickly share the key takeaway.',
+                     '好的，我来简单说一下这个显著性结论，然后给出一个更稳妥的建议。'):
             self.assertEqual(preamble_verdict(text, True), 'suspect', text)
         for text in ("Let's meet in Hall B.", "Let's run the pilot on Friday.", '我先说结论：周五大厅B空着。',
                      '我看大厅B不错。', 'Yes.', '可以。', "I'll send it to Bo now.", '我查了一下，周五大厅B空着。',

@@ -126,6 +126,8 @@ CLAUSE_END = re.compile(r'[，,。.!?！？；;:：…]')
 CLAUSE_SPLIT = re.compile(r'([，,。.!?！？；;:：…])')
 SENTENCE_OR_COLON = set('。.!?！？:：；;…')
 # A narrating clause that announces the answer itself works like a colon: what follows is content.
+# "…然后给出建议" / "…and then" after a narrating clause still describes the plan, not the answer.
+PLAN_CONTINUES = re.compile(r'^(?:然后|再|接着|顺便|and then|then)', re.I)
 ANSWER_INTRO = re.compile(r'结论|答案|结果是|简单说|直接说|in short|short answer|bottom line|the answer', re.I)
 # Audio arrives several times faster than its words, so the hold is bounded by wall time, not audio length.
 PREAMBLE_WAIT_SECONDS = 1.2  # no verdict yet: play anyway
@@ -152,7 +154,10 @@ def preamble_verdict(text, final):
     clauses, ends = [part.strip() for part in parts[0::2]], parts[1::2]
     *ended, last = clauses
     narrating = False  # inside a sentence that opened by narrating
+    announced = False  # the previous clause announced an action
     for clause, end in zip(ended, ends):
+        if clause and announced and PLAN_CONTINUES.match(clause):
+            narrating = True
         if clause:
             # A narrating clause carries through the rest of its sentence ("我先给你一个大概印象，价格用口语说清楚。");
             # a colon brings in content, so an answer after it ("我先说结论：周五可以。") plays whole.
@@ -160,8 +165,11 @@ def preamble_verdict(text, final):
                 return 'release'
             # Only an announced action carries on; after a bare filler ("Good question,") the next clause counts.
             narrating = narrating or bool(PREAMBLE_NARRATION.match(clause))
+        announced = narrating if clause else announced
         if end in SENTENCE_OR_COLON or ANSWER_INTRO.search(clause):
             narrating = False
+    if last and announced and PLAN_CONTINUES.match(last):
+        narrating = True
     if last and not narrating and not _narrating(last):
         if not final and PREAMBLE_HEAD.match(last):
             return 'suspect' if ended else None  # its verb is still to come

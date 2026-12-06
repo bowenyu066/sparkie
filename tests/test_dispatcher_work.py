@@ -3,6 +3,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sparkie.dispatcher import Dispatcher, MeetingTranscript, VoiceTasks, instructions_for
 from sparkie.items import ItemList
@@ -71,7 +72,7 @@ SPAWN = {'action': 'spawn_worker', 'item': 'i1', 'title': 'Hall A capacity',
 
 
 class WorkModeTests(unittest.IsolatedAsyncioTestCase):
-    PROACTIVE = True  # most tests exercise the full action set; QuietModeTests cover the default
+    INITIATIVE = 'full'  # most tests exercise the full action set; Quiet/LimitedModeTests cover the others
 
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -88,7 +89,7 @@ class WorkModeTests(unittest.IsolatedAsyncioTestCase):
 
         self.center = TaskCenter(TranscriptLedger(self.directory.name), self.worker, emit)
         self.dispatcher = Dispatcher(self.backend, self.items, MeetingTranscript(clock=lambda: 0.0), emit,
-                                     mode='work', tasks=self.center, proactive=self.PROACTIVE)
+                                     mode='work', tasks=self.center, initiative=self.INITIATIVE)
         self.dispatcher.start()
 
     async def asyncTearDown(self):
@@ -655,7 +656,12 @@ class ModeTests(unittest.TestCase):
         self.assertNotIn('spawn_worker', instructions_for('shadow'))
         self.assertIn('spawn_worker', instructions_for('work'))
         self.assertNotIn('{mode}', instructions_for('work') + instructions_for('shadow'))
-        quiet, proactive = instructions_for('work'), instructions_for('work', proactive=True)
+        quiet, proactive = instructions_for('work', 'quiet'), instructions_for('work', 'full')
+        limited = instructions_for('work')
+        self.assertIn('"kind": "result" | "correction" | "offer"', limited)
+        self.assertIn('open_for_s', limited)
+        with self.assertRaises(ValueError):
+            Dispatcher(None, ItemList(), MeetingTranscript(), print, initiative='eager')
         for placeholder in ('{start_rule}', '{speak_rule}', '{speech_kinds}', '{work_actions}'):
             self.assertNotIn(placeholder, quiet + proactive)
         self.assertIn('"correction"', quiet)
@@ -668,11 +674,15 @@ class ModeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             center = object()
             dispatcher = configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'}, tasks=center)
-            self.assertEqual((dispatcher.mode, dispatcher.tasks, dispatcher.proactive), ('work', center, False))
+            self.assertEqual((dispatcher.mode, dispatcher.tasks, dispatcher.initiative), ('work', center, 'limited'))
             dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
                                                {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_DISPATCHER_PROACTIVE': '1'},
                                                tasks=center)
-            self.assertTrue(dispatcher.proactive)
+            self.assertEqual(dispatcher.initiative, 'full')
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
+                                               {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_DISPATCHER_INITIATIVE': 'quiet'},
+                                               tasks=center)
+            self.assertEqual(dispatcher.initiative, 'quiet')
             with self.assertRaises(ValueError):
                 configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'})
 
@@ -697,7 +707,7 @@ SPEAK = {'action': 'speak', 'item': 'i1', 'kind': 'info', 'message': 'Hall B is 
 
 class SpeakTests(unittest.IsolatedAsyncioTestCase):
     """The dispatcher's speak action: checked when asked, checked again before the voice talks."""
-    PROACTIVE = True
+    INITIATIVE = 'full'
     asyncTearDown, kinds, seed = WorkModeTests.asyncTearDown, WorkModeTests.kinds, WorkModeTests.seed
 
     async def asyncSetUp(self):
@@ -814,7 +824,7 @@ class SpeakTests(unittest.IsolatedAsyncioTestCase):
 
 class QuietModeTests(unittest.IsolatedAsyncioTestCase):
     """The default dispatcher starts only work the room accepted and speaks only results and corrections."""
-    PROACTIVE = False
+    INITIATIVE = 'quiet'
     asyncTearDown, kinds, seed, spawn = (WorkModeTests.asyncTearDown, WorkModeTests.kinds, WorkModeTests.seed,
                                          WorkModeTests.spawn)
     ask, rejected = SpeakTests.ask, SpeakTests.rejected
@@ -912,6 +922,128 @@ class QuietModeTests(unittest.IsolatedAsyncioTestCase):
         await settle()
         self.assertNotEqual(old_task, self.dispatcher.item_tasks[request.item_id])
         self.assertEqual(request.check(), 'worker_result_superseded')
+
+
+
+class LimitedModeTests(unittest.IsolatedAsyncioTestCase):
+    """The default: researches a need nobody handled for a minute, offers help at most every five minutes."""
+    INITIATIVE = 'limited'
+    asyncTearDown, kinds, seed, spawn = (WorkModeTests.asyncTearDown, WorkModeTests.kinds, WorkModeTests.seed,
+                                         WorkModeTests.spawn)
+    ask, rejected = SpeakTests.ask, SpeakTests.rejected
+    work_errors = QuietModeTests.work_errors
+
+    async def asyncSetUp(self):
+        await WorkModeTests.asyncSetUp(self)
+        self.voice = FakeVoice()
+        self.dispatcher.voice = self.voice
+        self.now = 0.0
+        self.dispatcher.transcript.clock = self.dispatcher.clock = lambda: self.now
+
+    async def try_research(self):
+        await self.backend.replies.put(actions(SPAWN))
+        await settle()
+
+    async def test_research_for_an_unhandled_need_waits_about_a_minute(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        self.seed(OFFER)
+        await settle()
+        await self.try_research()
+        self.assertEqual(self.work_errors(), ['too_early'])
+        self.assertEqual(self.worker.requests, [])
+        self.now = 61.0
+        self.dispatcher.human_line('Bo', 'Anyway, the agenda.')
+        await settle()
+        self.assertEqual(json.loads(self.backend.requests[-1].items)[0]['open_for_s'], 61)
+        await self.try_research()
+        self.assertEqual(self.worker.requests, [SPAWN['brief']])
+        self.assertEqual(self.worker.access, ['research'], 'unrequested work never gets full access')
+
+    async def test_opening_a_need_sets_a_reminder_for_when_research_may_start(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        await settle()
+        with patch.object(self.dispatcher, '_wake_later') as wake:
+            await self.backend.replies.put(actions(OFFER))
+            await settle()
+        [(seconds, reason)] = [c.args for c in wake.call_args_list]
+        self.assertEqual((seconds, 'i1' in reason), (61.0, True))
+
+    async def test_a_declined_offer_is_not_done_anyway(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        self.seed(OFFER, {**ACCEPT, 'response': 'declined'})
+        self.now = 120.0
+        await settle()
+        await self.try_research()
+        self.assertEqual(self.work_errors(), ['too_early'])
+        self.assertEqual(self.worker.requests, [])
+
+    async def test_an_old_yes_does_not_give_research_full_access(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        self.seed(OFFER, ACCEPT, {'action': 'update', 'id': 'i1', 'said': 'Shall I email the venue too?', 'offer': True})
+        self.now = 120.0
+        await settle()
+        await self.try_research()
+        self.assertEqual(self.worker.access, ['research'])
+
+    async def test_a_need_given_back_gets_its_reminder(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats. Bo, can you check?')
+        self.seed({**OFFER, 'owner': 'person', 'owner_name': 'Bo'})
+        await settle()
+        with patch.object(self.dispatcher, '_wake_later') as wake:
+            await self.backend.replies.put(actions({'action': 'update', 'id': 'i1', 'owner': 'nobody'}))
+            await settle()
+        self.assertEqual(len(wake.call_args_list), 1)
+
+    async def test_the_reminder_only_wakes_the_dispatcher_for_a_need_still_unhandled(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats.')
+        await settle()
+        with patch.object(self.dispatcher, '_wake_later') as wake:
+            await self.backend.replies.put(actions(OFFER))
+            await settle()
+        check = wake.call_args.kwargs['check']
+        self.now = 61.0
+        self.assertTrue(check())
+        self.assertTrue(self.items.apply({'action': 'update', 'id': 'i1', 'owner': 'person', 'owner_name': 'Bo'},
+                                         len(self.dispatcher.transcript))['ok'])
+        self.assertFalse(check(), 'Bo took it on meanwhile')
+
+    async def test_a_newer_unanswered_offer_cannot_redirect_a_full_access_worker(self):
+        await self.spawn()
+        self.seed({'action': 'update', 'id': 'i1', 'said': 'Shall I email the venue too?', 'offer': True})
+        self.dispatcher.human_line('Ann', 'Hmm.')
+        await settle()
+        await self.backend.replies.put(actions({'action': 'message_worker', 'item': 'i1',
+                                                'message': 'Also email the venue to book Hall A.'}))
+        await settle()
+        self.assertEqual([f['error'] for f in self.kinds('dispatcher_action_rejected')], ['access_withdrawn'])
+        self.assertEqual(self.worker.revisions, [])
+
+    async def test_a_need_someone_took_on_is_never_researched(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows how many people Hall A seats. Bo, can you check?')
+        self.seed({**OFFER, 'owner': 'person', 'owner_name': 'Bo'})
+        self.now = 120.0
+        await settle()
+        await self.try_research()
+        self.assertEqual(self.worker.requests, [])
+
+    async def test_an_accepted_offer_starts_at_once(self):
+        await self.spawn()
+        self.assertEqual((self.worker.requests, self.worker.access), ([SPAWN['brief']], ['full']))
+
+    async def test_offers_are_rare_and_questions_or_facts_never_unprompted(self):
+        offer = {**SPEAK, 'kind': 'offer', 'message': 'Want me to check whether Hall B is free on Friday?'}
+        await self.ask({**SPEAK, 'kind': 'question'}, {**SPEAK, 'kind': 'info'}, offer, seed=[NOTICED])
+        self.assertEqual(self.rejected(), ['invalid_kind', 'invalid_kind'])
+        self.voice.requests[0].done('handed_to_voice')
+        self.now = 100.0
+        self.dispatcher.human_line('Ann', 'Lunch?')
+        self.seed({**NOTICED, 'content': 'Lunch numbers', 'line': 2})
+        second = {**SPEAK, 'item': 'i2', 'kind': 'offer', 'message': 'Shall I count lunch orders?'}
+        await self.ask(second, lines=('Hmm.',))
+        self.assertEqual(self.rejected()[-1], 'offer_too_soon')
+        self.now = 400.0
+        await self.ask(second, lines=('So?',))
+        self.assertEqual(len(self.voice.requests), 2)
 
 
 if __name__ == '__main__':
