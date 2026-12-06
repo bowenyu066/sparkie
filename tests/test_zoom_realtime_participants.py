@@ -21,7 +21,7 @@ from test_zoom_audio import packet
 
 class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, provider_failure=False, turn_detection='semantic_vad', workspace_server=None,
-                       auto_workspace=False, service_ready=True):
+                       auto_workspace=False, service_ready=True, voice_provider='openai'):
         sessions, received, snapshots, human_turns, activity, degraded = [], [], [], [], [], []
         shared_urls = []
         prepared = []
@@ -80,13 +80,18 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
             stream = os.fdopen(read_fd)
             previous = os.umask(0o077)
             try:
-                with patch.dict(os.environ, {'OPENAI_API_KEY':'fake', 'DEEPGRAM_API_KEY':'fake', 'SPARKIE_STT':'deepgram', 'ZOOM_PLATFORM':'macos',
-                                             'SPARKIE_TURN_DETECTION': turn_detection, 'SPARKIE_WEB_PORT': '5178',
+                with patch.dict(os.environ, {'OPENAI_API_KEY': '' if voice_provider == 'tinker' else 'fake',
+                                             'DEEPGRAM_API_KEY':'fake', 'TINKER_API_KEY':'fake', 'SPARKIE_STT':'deepgram',
+                                             'SPARKIE_VOICE_PROVIDER': voice_provider, 'ZOOM_PLATFORM':'macos',
+                                             'SPARKIE_TURN_DETECTION': 'semantic_vad' if voice_provider == 'tinker' else turn_detection,
+                                             'SPARKIE_WEB_PORT': '5178',
                                              'SPARKIE_ZOOM_AUTO_WORKSPACE': '1' if auto_workspace else '0',
                                              'SPARKIE_WORKSPACE_SERVER': workspace_server or '127.0.0.1:1'}), \
                      patch('sparkie.zoom_audio.ZoomMacAudioMeeting', Meeting), \
                      patch.object(realtime_session, 'WorkspaceServices', Services), \
-                     patch.object(realtime_session, 'RealtimeAgent', Agent), \
+                     patch.object(realtime_session, 'RealtimeAgent', Agent if voice_provider == 'openai' else None), \
+                     patch.object(realtime_session, 'TinkerVoiceAgent', Agent), \
+                     patch.object(realtime_session, 'macos_tts_available', return_value=True), \
                      patch.object(realtime_session, 'DeepgramEars', Ears), \
                      patch.object(realtime_session, 'SemanticTurnEars', SemanticEars), \
                      patch.object(realtime_session, 'configured_task_worker', return_value=Worker()), \
@@ -98,6 +103,7 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
             events = [json.loads(x) for x in (root/'events.jsonl').read_text().splitlines()]
             report = json.loads((root/'run.json').read_text())
         self.assertEqual(result, 0)
+        self.assertEqual(report['voice_provider'], voice_provider)
         self.assertEqual(prepared, [True] if auto_workspace else [])
         if workspace_server and (not auto_workspace or service_ready):
             linked = next(e for e in events if e['type'] == 'workspace_linked')
@@ -145,6 +151,9 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_deepgram_turn_detection_remains_selectable(self):
         await self.exercise(turn_detection='deepgram')
+
+    async def test_tinker_joins_without_an_openai_key_or_semantic_vad(self):
+        await self.exercise(turn_detection='deepgram', voice_provider='tinker')
 
     async def test_zoom_session_shares_the_linked_workspace_presentation_url(self):
         from sparkie.agent_runtime import AgentRuntime

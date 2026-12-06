@@ -63,7 +63,7 @@ You need:
 
 - An Apple Silicon Mac with Xcode and the Zoom Meeting SDK. The native build baseline is **SDK 7.1.5.84750 / Xcode 26.2**; see [macOS setup](docs/zoom-macos.md).
 - Python **3.11+**, [uv](https://docs.astral.sh/uv/), and Node.js **22.12+** with npm.
-- Zoom Meeting SDK credentials, a meeting to join, and OpenAI / Deepgram API access.
+- Zoom Meeting SDK credentials, a meeting to join, and credentials for the selected [voice provider](docs/realtime.md#tinker-voice-on-macos).
 - An installed, authenticated **Devin CLI** for the example configuration. Codex is also supported for background tasks.
 
 ```bash
@@ -80,6 +80,7 @@ Edit the local, Git-ignored `.env`:
 | Setting | What to supply |
 | --- | --- |
 | `OPENAI_API_KEY` | Realtime voice and semantic turn detection |
+| `TINKER_API_KEY` | macOS Tinker voice with `SPARKIE_VOICE_PROVIDER=tinker` |
 | `DEEPGRAM_API_KEY` | Human speech transcription |
 | `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET` | Meeting SDK app credentials |
 | `ZOOM_MEETING_ID`, `ZOOM_MEETING_PASSWORD` | Meeting number and passcode |

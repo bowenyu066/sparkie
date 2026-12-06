@@ -63,6 +63,7 @@ class DevinWakeRouter:
         self.directory = tempfile.TemporaryDirectory(prefix='sparkie-wake-')
         env = dict(os.environ)
         env.pop('OPENAI_API_KEY', None)
+        env.pop('TINKER_API_KEY', None)
         try:
             async with asyncio.timeout(10):
                 self.process = await self.process_factory(

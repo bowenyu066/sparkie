@@ -27,6 +27,13 @@ ZOOM_PLATFORM=macos bash scripts/zoom.sh --language en-US --seconds 3600
 
 SPARKIE_TASK_BACKEND selects devin or codex. Devin defaults to swe-1-6-fast and reuses one process/conversation per voice session. Tasks are serial; foreground conversation continues. Running Devin tasks accept revisions through update_task; prior external effects are not rolled back. Other backends may reject updates after execution starts. Ending the session terminates pending work.
 
+### Tinker voice on macOS
+
+Set `SPARKIE_VOICE_PROVIDER=tinker` in the local `.env` and fill in `TINKER_API_KEY` and `DEEPGRAM_API_KEY`.
+This selects Deepgram streaming transcription and turn detection, Tinker Inkling 2 Small for replies and tool calls,
+and macOS speech synthesis for playback. Set `SPARKIE_WAKE_ROUTER=rules` for local Zoom wake detection with those two keys.
+The same launch command and [doctor check](manual-setup.md) apply. The first reply exercises the Tinker connection.
+
 ## Identity and replies
 
 Sparkie is an AI meeting teammate that helps turn discussion into completed work. Simple introductions are answered directly. Self-reports are delegated with a short artifact title and explicit public facts about Sparkie, its role, capabilities and limits; the worker does not receive the Realtime system prompt.

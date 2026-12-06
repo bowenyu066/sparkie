@@ -1,4 +1,4 @@
-"""OpenAI Realtime wire adapter. Audio transport and task execution are injected."""
+"""Voice session controls and the OpenAI Realtime connection."""
 import asyncio
 import base64
 import json
@@ -330,6 +330,8 @@ def session_config(model, *, meeting_mode=False):
 ACTING_TOOLS = ('delegate_task', 'update_task', 'cancel_task', 'present_artifact', 'hide_artifact')
 
 class RealtimeAgent:
+    provider = 'openai'
+    transcription_input = False
     BARGE_IN_CONFIRM_SECONDS = .350
 
     def __init__(self, key, audio: RealtimeAudioTransport, tasks, emit, model='gpt-realtime-2.1', connector=connect, output_policy=None, wake_router=None, workspace=None):
@@ -520,8 +522,11 @@ class RealtimeAgent:
                   action='resume_buffered_audio')
 
     async def participant_speech(self, event):
-        """Only the self-filtered participant router calls this boundary."""
-        if not self.participant_input or self.external_input or not event.stream_id:
+        """Handle speech activity from the selected transcription source."""
+        if self.external_input or not (self.participant_input or self.transcription_input):
+            return
+        stream_id = event.stream_id if self.participant_input else 'mixed'
+        if not stream_id:
             return
         async with self.turn_lock:
             if event.phase == 'candidate':
@@ -537,21 +542,22 @@ class RealtimeAgent:
                     # A different participant's onset gets its own full window to be confirmed as speech.
                     self.candidate_speakers.add(event.speaker_id)
                     self.candidate_until = now + self.BARGE_IN_CONFIRM_SECONDS
-                    if self.output_policy.chain is not None:
+                    if self.output_policy is not None and self.output_policy.chain is not None:
                         self.hold_for_candidate()
             elif event.phase == 'started':
-                if event.stream_id in self.participant_speakers:
+                if stream_id in self.participant_speakers:
                     return
-                self.participant_speakers.add(event.stream_id)
+                self.participant_speakers.add(stream_id)
                 self.user_speaking = True
                 # A manual unmute arms the final turn, not the VAD start.
-                manual_next = self.output_policy.manual_next
+                manual_next = self.output_policy.manual_next if self.output_policy is not None else False
                 self.emit('zoom_human_speech_started', speaker_id=event.speaker_id,
                           stream_id=event.stream_id, timestamp_ms=event.timestamp_ms)
                 await self._interrupt()
-                self.output_policy.manual_next = manual_next
-            elif event.phase == 'stopped' and event.stream_id in self.participant_speakers:
-                self.participant_speakers.remove(event.stream_id)
+                if self.output_policy is not None:
+                    self.output_policy.manual_next = manual_next
+            elif event.phase == 'stopped' and stream_id in self.participant_speakers:
+                self.participant_speakers.remove(stream_id)
                 self.user_speaking = bool(self.participant_speakers)
                 self.last_user_stop = time.monotonic()
                 self.emit('zoom_human_speech_stopped', speaker_id=event.speaker_id,
@@ -573,10 +579,15 @@ class RealtimeAgent:
             self.emit('zoom_barge_in_unavailable', reason='participant_transcription_failed')
 
     async def human_transcript(self, record):
-        if self.output_policy is None or self.external_input:
+        if self.external_input or (self.output_policy is None and not self.transcription_input):
             return
         async with self.turn_lock:
             if record.get('source', 'human') != 'human' or not record.get('is_final'):
+                return
+            if self.output_policy is None:
+                await self.send({'type': 'conversation.item.create', 'item': {'type': 'message',
+                    'role': 'user', 'content': [{'type': 'input_text', 'text': record['text']}]}})
+                await self.user_turn_available()
                 return
             identifier = (record.get('meeting_id'), record.get('event_id'))
             if identifier in self.output_policy.seen:
@@ -584,16 +595,17 @@ class RealtimeAgent:
             self.output_policy.seen.add(identifier)
             if hasattr(self.tasks, 'supersede_zoom_results'):
                 self.tasks.supersede_zoom_results(record['text'])
-            if self.participant_input:
+            transcript_in_context = self.participant_input or self.transcription_input
+            if transcript_in_context:
                 # Include ordinary discussion and words spoken during playback. Mixed
                 # audio is silenced for this mode, so there is one authoritative input.
                 await self.send({'type': 'conversation.item.create', 'item': {'type': 'message',
                     'role': 'user', 'content': [{'type': 'input_text', 'text': record['text']}]}})
                 self.context_lines += 1
-            await self._zoom_transcript(record['text'], context_entered=self.participant_input,
+            await self._zoom_transcript(record['text'], context_entered=transcript_in_context,
                                         speaker=record.get('speaker'), speaker_id=record.get('speaker_id'),
                                         event_id=record.get('event_id'), spoken_at=record.get('timestamp_ms'),
-                                        context_line=self.context_lines if self.participant_input else None)
+                                        context_line=self.context_lines if transcript_in_context else None)
 
     async def _zoom_transcript(self, text, *, context_entered=False, speaker=None, speaker_id=None, event_id=None,
                                spoken_at=None, context_line=None):
@@ -1146,7 +1158,7 @@ class RealtimeAgent:
         if kind == 'session.updated':
             self.ready.set()
             audio_input = event.get('session', {}).get('audio', {}).get('input', {})
-            self.emit('realtime_ready', model=self.model,
+            self.emit('realtime_ready', model=self.model, provider=self.provider,
                       noise_reduction=audio_input.get('noise_reduction'),
                       turn_detection=audio_input.get('turn_detection'))
         elif kind == 'error':
@@ -1166,7 +1178,7 @@ class RealtimeAgent:
                 self.response_pending = self.response_id is None
                 self.emit('response_overlap')
                 return
-            self.emit('provider_error', provider='openai', code=safe_error_code(code))
+            self.emit('provider_error', provider=self.provider, code=safe_error_code(code))
             raise ProviderError('realtime_error', provider_code=safe_error_code(code))
         elif kind == 'input_audio_buffer.speech_started':
             item_id = event.get('item_id')
@@ -1432,7 +1444,7 @@ class RealtimeAgent:
             if response.get('status') == 'failed':
                 details = response.get('status_details') or {}
                 error = details.get('error') or {}
-                self.emit('provider_error', provider='openai', reason='realtime_response_failed',
+                self.emit('provider_error', provider=self.provider, reason='realtime_response_failed',
                           code=safe_error_code(error.get('code')))
                 raise ProviderError('realtime_response_failed', provider_code=safe_error_code(error.get('code')))
             continuation = self.text.pop(response_id, False)

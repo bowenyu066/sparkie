@@ -45,6 +45,7 @@ class CodexTaskWorker:
             # Keep configured tool environments; use CLI login instead of the voice API key for billing.
             child_env = dict(os.environ)
             child_env.pop('OPENAI_API_KEY', None)
+            child_env.pop('TINKER_API_KEY', None)
             instructions += ARTIFACT_INSTRUCTIONS
             process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,

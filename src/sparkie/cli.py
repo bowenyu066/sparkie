@@ -9,20 +9,21 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from .providers import ProviderError
+from .voice_config import macos_tts_available, voice_configuration
 from .zoom_config import selected_platform, sdk_path, sdk_present
 
 
 def doctor():
-    checks = {}
-    names = ["OPENAI_API_KEY"] + (["DEEPGRAM_API_KEY"] if os.getenv("SPARKIE_STT") == "deepgram" else [])
-    for name in names + [
-                 "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET", "ZOOM_MEETING_ID", "ZOOM_MEETING_PASSWORD"]:
-        checks[name] = bool(os.getenv(name))
     try:
+        provider, _, voice_keys = voice_configuration()
         target = selected_platform()
     except ValueError as error:
         print(str(error))
         return 1
+    checks = {name: bool(os.getenv(name)) for name in (*voice_keys,
+              "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET", "ZOOM_MEETING_ID", "ZOOM_MEETING_PASSWORD")}
+    if provider == "tinker":
+        checks["MACOS_TTS"] = macos_tts_available()
     checks["ZOOM_SDK_FILES"] = sdk_present(target, sdk_path(target))
     if target == "macos":
         checks["MACOS_HOST"] = platform.system() == "Darwin"

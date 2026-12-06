@@ -36,6 +36,7 @@ STREAM_LIMIT = 8 * 2**20
 def _login_env(*keys):
     """The child bills through its CLI login, never through an API key exported for something else."""
     env = dict(os.environ)
+    env.pop('TINKER_API_KEY', None)
     for key in keys:
         env.pop(key, None)
     return env
