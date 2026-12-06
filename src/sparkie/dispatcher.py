@@ -41,9 +41,16 @@ WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model'},
                'cancel_worker': {'action', 'item'},
                'speak': {'action', 'item', 'message', 'kind'}}
 SPEECH_KINDS = ('result', 'offer', 'question', 'info', 'correction')
-# Without proactive mode (the default since 2026-12-05, owner's choice) the dispatcher starts only work the room
-# accepted and speaks up only with such a result or to correct something Sparkie said.
-QUIET_SPEECH_KINDS = ('result', 'correction')
+# How much the dispatcher does unasked (owner's choice, 2026-12-05):
+#   quiet:   only work the room accepted; speaks only such results and corrections.
+#   limited: (default) also researches a need nobody is handling once it has stayed open a while, and may offer
+#            help now and then; never asks questions or adds facts unprompted.
+#   full:    everything, as before.
+INITIATIVES = ('quiet', 'limited', 'full')
+INITIATIVE_SPEECH = {'quiet': ('result', 'correction'), 'limited': ('result', 'correction', 'offer'),
+                     'full': SPEECH_KINDS}
+INITIATIVE_WAIT_SECONDS = 60.0  # limited: a need must stay open this long before unrequested work starts
+OFFER_GAP_SECONDS = 300.0       # limited: at most one offer this often
 MAX_SPEECH = 400
 SPEECH_GAP_SECONDS = 20.0     # at least this long between two things the dispatcher says unprompted
 SPEECH_EXPIRY_SECONDS = 60.0  # a request that finds no quiet moment by then is dropped
@@ -141,22 +148,32 @@ WORK_ACTION_FORMATS = """
 PROACTIVE_START = """- Start a worker yourself only for a noticed item: when Sparkie offered and the room accepted, or
   to look something up or prepare a draft for a need nobody is handling. Never start one for an
   item a person owns."""
+LIMITED_START = """- Start a worker yourself only for a noticed item. Start it at once when Sparkie offered to do it and
+  the room accepted. Otherwise you may look something up or prepare a draft for a need nobody is
+  handling, but only once it has stayed open for about a minute (an open item shows "open_for_s"):
+  the room often settles it itself. Never start one for an item a person owns."""
 QUIET_START = """- Start a worker yourself only for a noticed item where Sparkie offered to do it and the room
   accepted. Never start work nobody asked for, and never for an item a person owns."""
 PROACTIVE_SPEAK = """- Use speak to have Sparkie say something to the room unprompted: the result of a worker you started,
   an offer to help ("offer"), a short question, a fact the room is missing, or a correction of something
   Sparkie said that is wrong ("correction"). Speak only when it clearly helps now; silence is the default."""
+LIMITED_SPEAK = """- Use speak only for three things: the result of a worker you started ("result"); a correction
+  ("correction") when something Sparkie said is clearly wrong, such as a miscalculated number, a misheard
+  name or a claim a finished result contradicts; or, now and then, an offer to help ("offer"), at most one
+  every five minutes and only when it would clearly help. Do not ask questions or add facts unprompted;
+  silence is the default."""
 QUIET_SPEAK = """- Use speak only for two things: the result of a worker you started ("result"), or a correction
   ("correction") when something Sparkie said is clearly wrong, such as a miscalculated number, a misheard
   name or a claim a finished result contradicts. Do not offer help, ask questions or add facts unprompted;
   silence is the default."""
 
 
-def instructions_for(mode, proactive=False):
+def instructions_for(mode, initiative='limited'):
     work = mode == 'work'
-    kinds = SPEECH_KINDS if proactive else QUIET_SPEECH_KINDS
-    work_mode = WORK_MODE.replace('{start_rule}', PROACTIVE_START if proactive else QUIET_START).replace(
-        '{speak_rule}', PROACTIVE_SPEAK if proactive else QUIET_SPEAK)
+    kinds = INITIATIVE_SPEECH[initiative]
+    start = {'quiet': QUIET_START, 'limited': LIMITED_START, 'full': PROACTIVE_START}[initiative]
+    speak = {'quiet': QUIET_SPEAK, 'limited': LIMITED_SPEAK, 'full': PROACTIVE_SPEAK}[initiative]
+    work_mode = WORK_MODE.replace('{start_rule}', start).replace('{speak_rule}', speak)
     formats = WORK_ACTION_FORMATS.replace('{speech_kinds}', ' | '.join(f'"{k}"' for k in kinds))
     return INSTRUCTIONS.replace('{mode}', work_mode if work else SHADOW_MODE).replace(
         '{work_actions}', formats if work else '')
@@ -303,15 +320,18 @@ def parse_reply(reply):
 
 class Dispatcher:
     def __init__(self, backend, items, transcript, emit, *, mode='shadow', tasks=None, clock=time.monotonic,
-                 proactive=False):
+                 initiative='limited'):
         if mode not in MODES:
             raise ValueError('dispatcher mode must be shadow or work')
+        if initiative not in INITIATIVES:
+            raise ValueError('dispatcher initiative must be quiet, limited or full')
         if mode == 'work' and tasks is None:
             raise ValueError('work mode needs a task center')
         self.backend, self.items, self.transcript, self.emit = backend, items, transcript, emit
         self.mode, self.tasks, self.clock = mode, tasks, clock
-        self.proactive = proactive
-        self.instructions = instructions_for(mode, proactive)
+        self.initiative = initiative
+        self.instructions = instructions_for(mode, initiative)
+        self.last_offer_at = None
         self.task_items = {}   # task id -> item id, for every worker this dispatcher started
         self.item_tasks = {}   # item id -> task id of its current worker
         self.task_records = {}  # task id -> the full task record shown on the item
@@ -434,6 +454,11 @@ class Dispatcher:
             # A new item's id exists only now. Look once more, so a direct request gets its
             # worker even if the room goes quiet and no further line would wake the dispatcher.
             self.poke('new items were opened; start workers for those that need one now')
+        if self.mode == 'work' and self.initiative == 'limited':
+            for a, r in zip(actions, results):
+                if r.get('ok') and isinstance(a, dict) and (
+                        a.get('action') == 'open' or (a.get('action') == 'update' and a.get('owner') == 'nobody')):
+                    self._remind_when_ripe(r.get('id') or a.get('id'))  # also when someone gives a need back
         if any(r.get('error') == 'persist_failed' for r in results):
             # An action that could not be stored did not happen; reread these lines next time.
             self.emit('dispatcher_cursor_held', reason='persist_failed', read_up_to=self.items.read_up_to)
@@ -455,7 +480,36 @@ class Dispatcher:
         item = self.items.get(item_id)
         return (item is not None and item_id not in self.item_tasks and item['status'] not in CLOSED
                 and item['owner'] != 'person' and item['origin'] != 'asked'
-                and (self.proactive or self._requested(item)))
+                and (self.initiative == 'full' or self._requested(item)))
+
+    def _open_for(self, item):
+        """Seconds since the room raised the item (its source line)."""
+        line = (item.get('source') or {}).get('line')
+        if not isinstance(line, int) or not 1 <= line <= len(self.transcript.lines):
+            return 0.0
+        now_ms = (self.transcript.clock() - self.transcript.started) * 1000
+        return max(0.0, (now_ms - self.transcript.lines[line - 1]['ms']) / 1000)
+
+    def _unrequested_ok(self, item):
+        """Limited initiative: unrequested work only for a need that stayed open a while with nobody on it."""
+        offers = [said for said in item.get('said') or [] if said.get('offer')]
+        declined = bool(offers) and offers[-1].get('response') == 'declined'
+        return (item['origin'] == 'noticed' and item['owner'] == 'nobody' and not declined
+                and self._open_for(item) >= INITIATIVE_WAIT_SECONDS)
+
+    def _remind_when_ripe(self, item_id):
+        item = self.items.get(item_id) if isinstance(item_id, str) else None
+        if item is None or item['origin'] != 'noticed' or item['owner'] != 'nobody' or item['status'] in CLOSED:
+            return
+        left = INITIATIVE_WAIT_SECONDS - self._open_for(item)
+
+        def still_unhandled():
+            current = self.items.get(item_id)
+            return (current is not None and current['status'] not in CLOSED and item_id not in self.item_tasks
+                    and self._unrequested_ok(current))
+        self._wake_later(max(left, 0.0) + 1.0, f'item {item_id} has been open for a minute; if nobody is handling it '
+                                               'and it still matters, you may start research for it now',
+                         check=still_unhandled)
 
     def _apply(self, action, upto):
         kind = action.get('action') if isinstance(action, dict) else None
@@ -517,14 +571,19 @@ class Dispatcher:
                     # Direct requests have one owner, the voice hand-off, so one spoken request can
                     # never start two workers however the two paths are timed.
                     raise ItemError('voice_owns_requests')
-                if not self.proactive and not self._requested(item):
-                    raise ItemError('not_requested')  # only work the room accepted
+                if self.initiative != 'full' and not self._requested(item):
+                    if self.initiative == 'quiet':
+                        raise ItemError('not_requested')  # only work the room accepted
+                    if not self._unrequested_ok(item):
+                        raise ItemError('too_early')  # the room often settles a need itself within a minute
                 brief = _text(action.get('brief'), MAX_BRIEF, 'brief', single_line=False)
                 title = _text(action.get('title'), MAX_TITLE, 'title')
                 model = action.get('model')
                 if 'model' in action and model not in WORKER_MODELS:
                     raise ItemError('invalid_model')  # omit the key for the default, never null
                 access = self._access(item)
+                if self.initiative != 'full' and item['origin'] != 'asked' and not self._requested(item):
+                    access = 'research'  # an older yes never covers a newer, unanswered offer
                 # Submit and the memory link below run with no await between them, so no other
                 # action can see this item without its worker.
                 extra = {} if model is None else {'model': model}
@@ -555,7 +614,8 @@ class Dispatcher:
                         raise ItemError('item_closed')
                     if item['owner'] == 'person':
                         raise ItemError('item_owned_by_person')
-                    if self.task_records[current].get('access') == 'full' and self._access(item) != 'full':
+                    if self.task_records[current].get('access') == 'full' and (self._access(item) != 'full' or (
+                            self.initiative != 'full' and item['origin'] != 'asked' and not self._requested(item))):
                         # The room took back its yes; a full-access worker gets no new instructions.
                         raise ItemError('access_withdrawn')
                     message = _text(action.get('message'), MAX_BRIEF, 'message', single_line=False)
@@ -683,7 +743,7 @@ class Dispatcher:
 
     @staticmethod
     def _requested(item):
-        """Without proactive mode, work needs a request: Sparkie's latest offer on the item was accepted."""
+        """A request for work: Sparkie's latest offer on the item was accepted."""
         offers = [said for said in item.get('said') or [] if said.get('offer')]
         return bool(offers) and offers[-1].get('response') == 'accepted'
 
@@ -767,10 +827,10 @@ class Dispatcher:
         if self.voice is None:
             raise ItemError('no_voice')
         message = _text(action.get('message'), MAX_SPEECH, 'message', single_line=False)
-        kind = action.get('kind', 'info' if self.proactive else None)
-        if kind not in (SPEECH_KINDS if self.proactive else QUIET_SPEECH_KINDS):
+        kind = action.get('kind', 'info' if self.initiative == 'full' else None)
+        if kind not in INITIATIVE_SPEECH[self.initiative]:
             raise ItemError('invalid_kind')
-        if not self.proactive and kind == 'result' and (
+        if self.initiative != 'full' and kind == 'result' and (
                 item['id'] not in self.item_tasks or (item.get('task') or {}).get('status') != 'completed'):
             raise ItemError('no_worker_result')  # only the finished result of a worker this dispatcher started
         if kind == 'correction' and not any(line['kind'] == 'sparkie' for line in self.transcript.lines):
@@ -783,6 +843,8 @@ class Dispatcher:
         reason = self._speech_blocker(item_id, kind, message)
         if reason:
             raise ItemError(reason)
+        if self._offer_too_soon(kind):
+            raise ItemError('offer_too_soon')
         if self.pending_speech is not None:
             waiting = self.pending_speech
             if waiting.item_id != item_id:
@@ -824,6 +886,8 @@ class Dispatcher:
         reason = self._speech_blocker(request.item_id, request.kind, request.message)
         if reason:
             return reason
+        if self._offer_too_soon(request.kind):
+            return 'offer_too_soon'
         if not self.idle:
             return 'wait'  # lines the dispatcher has not read yet might change its mind
         if self.last_speech_at is not None and self.clock() - self.last_speech_at < SPEECH_GAP_SECONDS:
@@ -837,6 +901,8 @@ class Dispatcher:
                 self.pending_speech = None
             if status == 'handed_to_voice':
                 self.last_speech_at = self.clock()
+                if request.kind == 'offer':
+                    self.last_offer_at = self.last_speech_at
                 self.speech_said.setdefault(request.item_id, set()).add(self._normalized(request.message))
             self._set_speech(request, status, reason)
             self.emit('dispatcher_speech_' + ('delivered' if status == 'handed_to_voice' else 'dropped'),
@@ -849,6 +915,10 @@ class Dispatcher:
             except Exception:
                 pass
 
+    def _offer_too_soon(self, kind):
+        return (kind == 'offer' and self.initiative == 'limited' and self.last_offer_at is not None
+                and self.clock() - self.last_offer_at < OFFER_GAP_SECONDS)
+
     def _set_speech(self, request, status, reason=None):
         record = {'message': request.message, 'kind': request.kind, 'status': status}
         if reason:
@@ -857,13 +927,16 @@ class Dispatcher:
         if current is None or current.get('request_id') in (None, request.request_id) or status == 'queued':
             self.speech[request.item_id] = {**record, 'request_id': request.request_id}
 
-    def _wake_later(self, seconds, reason):
+    def _wake_later(self, seconds, reason, check=None):
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        def fire():
+            if check is None or check():
+                self.poke(reason)
         self.timers = [t for t in self.timers if not t.cancelled()]
-        self.timers.append(loop.call_later(max(0.0, seconds), self.poke, reason))
+        self.timers.append(loop.call_later(max(0.0, seconds), fire))
 
     def stop_work(self):
         """Refuse new worker actions from now on, for example before the task center shuts down."""
@@ -914,6 +987,8 @@ class Dispatcher:
             if task:
                 entry['task'] = {k: task[k] for k in ('status', 'title', 'access', 'model', 'brief', 'revision',
                                                       'summary', 'error', 'artifact', 'artifact_error') if k in task}
+            if self.initiative == 'limited' and item['status'] not in CLOSED:
+                entry['open_for_s'] = round(self._open_for(item))
             visible.append(entry)
         return visible
 
