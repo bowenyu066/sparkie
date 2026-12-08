@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sparkie.zoom_config import meeting_config, private_write, sdk_path, selected_platform
+from sparkie.zoom_config import meeting_config, parse_meeting, private_write, sdk_path, selected_platform
 from sparkie.cli import doctor
 from sparkie import zoom_macos
 
@@ -38,12 +38,36 @@ class ZoomConfigTests(unittest.TestCase):
         self.assertEqual(actual, hmac.new(b'secret-test', f'{header}.{payload}'.encode(), hashlib.sha256).digest())
 
     def test_invalid_configuration_is_rejected_without_echoing_values(self):
-        for value in ['https://zoom.us/j/12345678901', '１２３４５６７８９０１', '123']:
+        for value in ['https://zoom.evil.example/j/12345678901', 'https://zoom.us/my/someone', 'https://zoom.us.evil.example/j/12345678901',
+                      'https://agency.zoomgov.com/j/12345678901', '１２３４５６７８９０１', '123']:
             with self.assertRaises(ValueError) as caught:
                 meeting_config(dict(ENV, ZOOM_MEETING_ID=value))
             self.assertNotIn(value, str(caught.exception))
         with self.assertRaisesRegex(ValueError, 'Missing: ZOOM_CLIENT_SECRET'):
             meeting_config(dict(ENV, ZOOM_CLIENT_SECRET=''))
+
+    def test_invitation_links_and_numbers(self):
+        cases = {'123 4567-8901': ('12345678901', None),
+                 'https://us05web.zoom.us/j/81234567890?pwd=AbC.1': ('81234567890', 'AbC.1'),
+                 'zoom.us/j/81234567890': ('81234567890', None),
+                 'zoommtg://zoom.us/join?confno=81234567890&pwd=x': ('81234567890', 'x'),
+                 'https://zoom.us/wc/join/81234567890': ('81234567890', None),
+                 'https://mit.zoom.us/s/81234567890': ('81234567890', None),
+                 'mit.zoom.com/j/81234567890': ('81234567890', None)}
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(parse_meeting(text), expected)
+
+    def test_passcode_is_optional_and_a_typed_one_wins_over_the_link(self):
+        env = {k: v for k, v in ENV.items() if k != 'ZOOM_MEETING_PASSWORD'}
+        self.assertEqual(meeting_config(env)['meeting_password'], '')
+        linked = dict(env, ZOOM_MEETING_ID='https://zoom.us/j/81234567890?pwd=encoded')
+        self.assertEqual(meeting_config(linked)['meeting_password'], 'encoded')
+        self.assertEqual(meeting_config(dict(linked, ZOOM_MEETING_PASSWORD=' 4321 '))['meeting_password'], '4321')
+
+    def test_on_behalf_token_only_when_given(self):
+        self.assertNotIn('on_behalf_token', meeting_config(ENV))
+        self.assertEqual(meeting_config(dict(ENV, ZOOM_OBF_TOKEN=' obf '))['on_behalf_token'], 'obf')
 
     def test_platform_defaults_and_sdk_override(self):
         self.assertEqual(selected_platform({}), 'linux')

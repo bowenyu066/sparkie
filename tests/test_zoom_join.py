@@ -157,7 +157,36 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
             await self.meeting.join()
         fields = failure_details(caught.exception)
         self.assertEqual(fields['reason'], 'external_meeting_restricted')
-        self.assertIn('owns the Meeting SDK app', fields['hint'])
+        self.assertIn('Sign in with Zoom', fields['hint'])
+
+    def test_recording_permission_stages_tell_the_host_only_about_a_real_prompt(self):
+        progress = NativeJoinProgress(self.log)
+        progress.feed_line(b'MEETING_STATUS state=3 error=101 reason=0')
+        for line, stage, hint in ((b'RECORDING_WAITING_FOR_HOST', 'RECORDING_WAITING_FOR_HOST', 'as soon as the host'),
+                                  (b'REQUEST_RECORDING_PRIVILEGE result=4 approver=7', 'RECORDING_REQUEST_FAILED', 'did not send'),
+                                  (b'REQUEST_RECORDING_PRIVILEGE result=0 approver=7', 'RECORDING_REQUESTED', 'Ask the host'),
+                                  (b'RECORDING_REQUEST_STATUS status=1', 'RECORDING_DENIED', 'declined'),
+                                  (b'RECORDING_REQUEST_STATUS status=0', 'RECORDING_GRANTED', None)):
+            self.assertTrue(progress.feed_line(line))
+            fields = progress.snapshot()
+            self.assertEqual(fields['native_stage'], stage)
+            if hint:
+                self.assertIn(hint, fields['hint'])
+
+    async def test_on_behalf_token_failures_say_what_to_do(self):
+        for error, reason, hint in ((501, 'authorized_user_not_in_meeting', 'must be in the meeting'),
+                                    (505, 'zoom_sign_in_rejected', 'Sign in with Zoom again'),
+                                    (504, 'external_meeting_restricted', 'Sign in with Zoom')):
+            with self.subTest(error=error):
+                self.meeting = ZoomMacAudioMeeting(self.path, self.path / 'unused', join_timeout=.015)
+                self.meeting.on_event = lambda kind, **fields: None
+                self.write(['SDK_AUTH_RESULT result=0', 'JOIN_REQUEST result=0',
+                            f'MEETING_STATUS state=6 error={error} reason=0'])
+                with self.assertRaises(ZoomJoinError) as caught:
+                    await self.meeting.join()
+                fields = failure_details(caught.exception)
+                self.assertEqual(fields['reason'], reason)
+                self.assertIn(hint, fields['hint'])
 
     async def test_audio_connect_stall_reports_native_stage_without_stale_success(self):
         self.write(['SDK_INIT result=0', 'AUTO_JOIN_VOIP result=0 enabled=0',

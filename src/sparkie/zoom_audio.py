@@ -82,7 +82,7 @@ class ZoomAudioMeeting:
         """Start the native SDK side and set self.port/self._token for connect()."""
         config = meeting_config()
         values = {k: config[k] for k in ('meeting_number', 'token', 'meeting_password')}
-        values.update(recording_token='', onBehalfOf_Token='', GetVideoRawData='false',
+        values.update(recording_token='', onBehalfOf_Token=config.get('on_behalf_token', ''), GetVideoRawData='false',
                       GetAudioRawData='true', SendVideoRawData='false', SendAudioRawData='true')
         if any(any(c in v for c in '\n\r"') for v in values.values()):
             raise ValueError('Zoom configuration contains unsupported characters')
@@ -601,8 +601,9 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
         probe.bind(('127.0.0.1', 0))
         self.port = probe.getsockname()[1]
         probe.close()
+        # exit_with_parent: if this session dies without leaving, the helper leaves the meeting itself.
         config.update(voice=True, participant_audio=self.participant_audio, mixed_audio=self.mixed_audio,
-                      bridge_port=self.port, bridge_token=self._token)
+                      bridge_port=self.port, bridge_token=self._token, exit_with_parent=os.getpid())
         self.runtime.mkdir(parents=True, exist_ok=True)
         config_path = self.runtime / 'config.json'
         private_write(config_path, json.dumps(config))

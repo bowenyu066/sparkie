@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sparkie · Join a meeting</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600&display=swap">
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div class="brand">Sparkie</div>
+    <div class="account">
+      <span id="account-name"></span>
+      <a id="sign-in" href="/api/zoom/login" hidden>Sign in with Zoom</a>
+      <button id="sign-out" type="button" class="link" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <section class="send" aria-labelledby="send-heading">
+    <h1 id="send-heading">Join meeting with Sparkie</h1>
+    <form id="join" autocomplete="off">
+      <label><span>Meeting number or link</span>
+        <input name="meeting" required inputmode="url" spellcheck="false" placeholder="812 3456 7890"></label>
+      <label><span>Passcode (optional)</span>
+        <input name="passcode" spellcheck="false"></label>
+      <button type="submit" id="send">Send Sparkie</button>
+    </form>
+    <p id="error" role="alert"></p>
+    <details id="paste" hidden>
+      <summary>Sign-in didn’t return?</summary>
+      <form id="paste-form">
+        <label><span>Paste the address Zoom opened</span>
+          <input name="url" spellcheck="false" placeholder="https://…?code=…"></label>
+        <button type="submit">Finish sign-in</button>
+      </form>
+    </details>
+  </section>
+
+  <section class="sheet" aria-labelledby="sheet-heading">
+    <div class="sheet-head"><h2 id="sheet-heading">Meetings</h2><span id="counts" class="counts"></span></div>
+    <ol id="sessions" class="sessions"></ol>
+  </section>
+</div>
+<script type="module" src="/src/join.js"></script>
+</body>
+</html>

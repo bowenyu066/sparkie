@@ -360,6 +360,7 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
 @property unsigned long long bytes;
 @property int peak;
 @property NSTimer *participantTimer;
+@property NSTimer *parentTimer;
 @property NSTimer *unmuteTimer;
 @property NSData *lastParticipants;
 @property NSWindow *shareWindow;
@@ -475,10 +476,27 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
         if (![self.config isKindOfClass:NSDictionary.class]) {
             printf("CONFIG_MISSING_OR_INVALID\n"); exit(1);
         }
-        for (NSString *key in @[@"token", @"meeting_number", @"meeting_password", @"display_name"]) {
+        for (NSString *key in @[@"token", @"meeting_number", @"display_name"]) {
             if (![self.config[key] isKindOfClass:NSString.class] || ![self.config[key] length]) {
                 printf("CONFIG_INVALID\n"); exit(1);
             }
+        }
+        // Meetings without a passcode have an empty one.
+        if (![self.config[@"meeting_password"] isKindOfClass:NSString.class]) {
+            printf("CONFIG_INVALID\n"); exit(1);
+        }
+        id parentValue = self.config[@"exit_with_parent"];
+        pid_t parent = [parentValue respondsToSelector:@selector(intValue)] ? [parentValue intValue] : 0;
+        if (parent > 1) {
+            // Started by this voice session (its pid, given in the config, so a session that died
+            // before this check is still noticed): if it is gone, nobody is left to end the meeting,
+            // so leave it rather than sit in it as a silent participant.
+            self.parentTimer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+                if (getppid() == parent || self.stopping) return;
+                [timer invalidate];
+                printf("PARENT_EXITED leaving=1\n");
+                [self shutdown];
+            }];
         }
         self.voice = [self.config[@"voice"] boolValue];
         bridge_participant_audio = self.config[@"participant_audio"] ? [self.config[@"participant_audio"] boolValue] : YES;
@@ -557,7 +575,11 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     ZoomSDKJoinMeetingElements *join = [ZoomSDKJoinMeetingElements new];
     join.userType = ZoomSDKUserType_WithoutLogin;
     join.meetingNumber = [self.config[@"meeting_number"] longLongValue];
-    join.password = self.config[@"meeting_password"];
+    NSString *passcode = self.config[@"meeting_password"];
+    join.password = [passcode isKindOfClass:NSString.class] && passcode.length ? passcode : nil;
+    // Meetings hosted outside the SDK app's own account need a participant's on-behalf token.
+    NSString *onBehalf = self.config[@"on_behalf_token"];
+    if ([onBehalf isKindOfClass:NSString.class] && onBehalf.length) join.onBehalfToken = onBehalf;
     join.displayName = self.config[@"display_name"];
     join.isNoVideo = YES;
     join.isNoAudio = YES;
@@ -1219,6 +1241,7 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     if (self.stopping) return;
     self.stopping = YES;
     [self.participantTimer invalidate]; self.participantTimer = nil;
+    [self.parentTimer invalidate]; self.parentTimer = nil;
     [self.unmuteTimer invalidate]; self.unmuteTimer = nil;
     [self stopShare];
     [self stopCamera];

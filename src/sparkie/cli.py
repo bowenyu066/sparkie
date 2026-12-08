@@ -21,7 +21,7 @@ def doctor():
         print(str(error))
         return 1
     checks = {name: bool(os.getenv(name)) for name in (*voice_keys,
-              "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET", "ZOOM_MEETING_ID", "ZOOM_MEETING_PASSWORD")}
+              "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET")}
     if provider == "tinker":
         checks["MACOS_TTS"] = macos_tts_available()
     checks["ZOOM_SDK_FILES"] = sdk_present(target, sdk_path(target))
@@ -54,6 +54,26 @@ def doctor():
     return 0 if all(checks.values()) else 1
 
 
+async def app():
+    """The launcher: the workspace server and web front end (reused when already running), then
+    join.html in the default browser, where a meeting number or link sends Sparkie in."""
+    import webbrowser
+    from .workspace_services import WorkspaceServices
+
+    port = os.getenv("SPARKIE_WEB_PORT") or "5178"
+    def report(kind, **fields):
+        if kind == "workspace_services_failed":
+            print(f"Could not start the local services ({fields.get('reason')}). {fields.get('hint', '')}")
+    services = WorkspaceServices(Path(__file__).resolve().parents[2],
+                                 os.getenv("SPARKIE_WORKSPACE_SERVER") or "127.0.0.1:8790", port, report)
+    if not await services.ensure():
+        return 1
+    url = f"http://localhost:{port}/join.html"
+    print(f"Sparkie launcher: {url}")
+    webbrowser.open(url)
+    return 0
+
+
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser(description="Sparkie meeting assistant")
@@ -71,6 +91,7 @@ def main():
             voice.add_argument("--input-device", default=os.getenv("SPARKIE_INPUT_DEVICE"))
             voice.add_argument("--output-device", default=os.getenv("SPARKIE_OUTPUT_DEVICE"))
             voice.add_argument("--echo-mode", choices=["speaker", "headphones"], default="speaker")
+    sub.add_parser("app", help="Start the local services and open the page that sends Sparkie into a meeting")
     workspace = sub.add_parser("workspace", help="Serve meeting workspaces over HTTP and WebSocket")
     workspace.add_argument("--host", default="127.0.0.1")
     workspace.add_argument("--port", type=int, default=8790)
@@ -84,6 +105,8 @@ def main():
     if args.command == "devices":
         from .local_audio import list_devices
         raise SystemExit(list_devices())
+    if args.command == "app":
+        raise SystemExit(asyncio.run(app()))
     if args.command == "workspace":
         from .workspace_server import workspace_session as command
     else:

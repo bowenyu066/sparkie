@@ -48,6 +48,7 @@ static unsigned bridge_self_id;
 @property long long meetingNumber;
 @property NSString *password;
 @property NSString *displayName;
+@property NSString *onBehalfToken;
 @property BOOL isNoVideo;
 @property BOOL isNoAudio;
 @end

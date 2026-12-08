@@ -63,8 +63,8 @@ You need:
 
 - An Apple Silicon Mac with Xcode and the Zoom Meeting SDK. The native build baseline is **SDK 7.1.5.84750 / Xcode 26.2**; see [macOS setup](docs/zoom-macos.md).
 - Python **3.11+**, [uv](https://docs.astral.sh/uv/), and Node.js **22.12+** with npm.
-- Zoom Meeting SDK credentials, a meeting to join, and credentials for the selected [voice provider](docs/realtime.md#tinker-voice-on-macos).
-- An installed, authenticated **Claude CLI** for the example configuration. Codex and Devin are also supported for background tasks.
+- Zoom Meeting SDK credentials and credentials for the selected [voice provider](docs/realtime.md#tinker-voice-on-macos).
+- An installed, logged-in **Codex CLI** (`codex login`). It runs the background workers, and the scout when `SPARKIE_SCOUT=work`; Claude and Devin are also supported for workers.
 
 ```bash
 uv sync --frozen
@@ -73,22 +73,22 @@ npm --prefix frontend ci
 cp -n .env.example .env
 ```
 
-### 2. Add credentials and meeting details
+### 2. Add credentials
 
 Edit the local, Git-ignored `.env`:
 
 | Setting | What to supply |
 | --- | --- |
-| `OPENAI_API_KEY` | Realtime voice with `SPARKIE_VOICE_PROVIDER=openai` (default) |
+| `OPENAI_API_KEY` | Realtime voice and transcription (the defaults `SPARKIE_VOICE_PROVIDER=openai`, `SPARKIE_STT=openai`) |
+| `OPENROUTER_API_KEY` | The wake check that decides whether a turn is for Sparkie |
 | `TINKER_API_KEY` | macOS Tinker voice with `SPARKIE_VOICE_PROVIDER=tinker` |
 | `DEEPGRAM_API_KEY` | Transcription when using Tinker or `SPARKIE_STT=deepgram` |
 | `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET` | Meeting SDK app credentials |
-| `ZOOM_MEETING_ID`, `ZOOM_MEETING_PASSWORD` | Meeting number and passcode |
 | `ZOOM_MACOS_SDK_PATH` | SDK extraction root containing `ZoomSDK/ZoomSDK.framework` |
 
-Choose the foreground provider in `.env` or set `SPARKIE_VOICE_PROVIDER` for a single launch. For a Tinker setup
-with just Tinker and Deepgram credentials, set `SPARKIE_WAKE_ROUTER=rules`. The [example configuration](.env.example)
-uses Claude background tasks and OpenRouter wake routing. See [manual setup](docs/manual-setup.md) for Zoom authorization.
+The meeting number is entered in the launcher, not in `.env`. Choose the foreground provider in `.env` or set
+`SPARKIE_VOICE_PROVIDER` for a single launch; for a Tinker setup with just Tinker and Deepgram credentials, set
+`SPARKIE_WAKE_ROUTER=rules`. See [manual setup](docs/manual-setup.md) and [Zoom authorization](docs/zoom-setup.md).
 
 ### 3. Build and join
 
@@ -98,24 +98,57 @@ Build the native receiver once, and again when its source changes:
 uv run --frozen python scripts/zoom-sanity.py build --platform macos
 ```
 
-Start Sparkie:
+Open the launcher:
 
 ```bash
-ZOOM_PLATFORM=macos bash scripts/zoom.sh --language en-US --seconds 3600
+uv run --frozen sparkie app
 ```
 
-Admit Sparkie from the waiting room, handle any macOS permission prompts, and grant the SDK’s required recording/raw-audio permission. Wait for `listening_ready`, then try:
+It starts the workspace services in the background and opens `http://localhost:5178/join.html`. Enter the meeting
+number or invitation link (a personal-room `/my/` link needs the number instead), the passcode if there is one, and
+press **Send Sparkie**. The list on the right shows where each meeting stands
+(joining, waiting for the host, waiting for recording permission, in the meeting); **Board** opens that meeting's live
+board and **Leave** takes Sparkie out. Sparkie can be in up to four meetings at once. Closing the page does not take
+it out of a meeting; it leaves when you press **Leave**, when the meeting ends, or when the launcher's background web
+service stops.
+
+While it joins, admit Sparkie from the waiting room and, as host, allow its recording request (it needs raw meeting
+audio). After a build, macOS may ask for Keychain access for **SparkieZoom**; choose **Always Allow**.
+Then try:
 
 > “Hey Sparkie, can you hear me?”
 >
 > “Write a short outline from our discussion and show it to us.”
 
-**The workspace starts with the call.** On macOS, Sparkie starts or reuses the local backend and frontend, then opens and requests sharing of the workspace after joining. Zoom host permissions still govern sharing. The services remain available after the meeting so you can view the results.
+Once in the meeting, Sparkie shows its board as its own video, so it stays visible while someone else shares; ask it
+to share its screen for a larger view (`SPARKIE_ZOOM_BOARD=share` makes that the default). The services remain
+available after the meeting so you can view the results.
 
-The default join budget is **10 minutes**, including waiting for admission. The `--seconds 3600` meeting duration starts at audio readiness. Use **Ctrl+C** to leave; finish any pending voice-session tasks first.
+#### Which meetings it can join
+
+Until Zoom approves the Meeting SDK app through its Marketplace review, the app may join only meetings hosted by the
+account that owns it; other meetings fail (SDK error 63). Host the meeting from that account, or submit the app for
+review.
+
+Meetings hosted by other accounts also need an on-behalf token from a signed-in participant who is already in the
+meeting. The launcher gets one for each join once you sign in:
+
+1. On the app's Marketplace page, set the OAuth redirect URL (and allow list) to
+   `https://127.0.0.1:5178/api/zoom/callback`, and add the `user:read:token` scope.
+2. Put the same address in `.env` as `ZOOM_OAUTH_REDIRECT_URI`. Zoom refuses `localhost` and plain-`http` addresses.
+3. Click **Sign in with Zoom** and authorize. The browser then shows a page that cannot load; copy its address and
+   paste it under **Sign-in didn't return?**. The sign-in is kept in `.runtime/zoom-account.json` and refreshes
+   itself; sign in again only if Zoom later rejects it.
+
+A hosted HTTPS page that hands the sign-in back to the launcher would remove the paste step; it is not built yet.
 
 <details>
-<summary><strong>Useful settings and troubleshooting</strong></summary>
+<summary><strong>Command line, settings and troubleshooting</strong></summary>
+
+Without the launcher, put `ZOOM_MEETING_ID` (a number or an invitation link) and an optional `ZOOM_MEETING_PASSWORD`
+in `.env`, then run `ZOOM_PLATFORM=macos bash scripts/zoom.sh --language en-US --seconds 3600`. Use **Ctrl+C** to
+leave. The join budget is **10 minutes**, including waiting for admission; the meeting duration starts at audio
+readiness.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -123,10 +156,16 @@ The default join budget is **10 minutes**, including waiting for admission. The 
 | `SPARKIE_ZOOM_AUTO_WORKSPACE` | `1` | Start/reuse workspace services; set `0` to manage them yourself |
 | `SPARKIE_WORKSPACE_SERVER` | `127.0.0.1:8790` | Workspace backend address |
 | `SPARKIE_WEB_PORT` | `5178` | Workspace frontend port |
-| `SPARKIE_TASK_BACKEND` | `claude` | Select `claude`, `codex` or `devin` for background work |
+| `SPARKIE_TASK_BACKEND` | `codex` | Select `codex`, `claude` or `devin` for background work |
 | `SPARKIE_WAKE_ROUTER` | `openrouter` in the template | Select `openrouter`, `devin` or local `rules` |
+| `SPARKIE_SCOUT` | `off` | `work` runs the scout that keeps the item list and steers workers; `shadow` only keeps the list |
+| `SPARKIE_SCOUT_INITIATIVE` | `limited` | How much the scout does unasked: `quiet`, `limited` or `full` |
+| `SPARKIE_ZOOM_BOARD` | `camera` | Show the board as Sparkie's video, as a screen `share`, or `off` |
+| `ZOOM_OAUTH_REDIRECT_URI` | `http://localhost:5178/api/zoom/callback` | The launcher's Zoom sign-in return address; Zoom refuses the default (see above) |
 
-The foreground voice, wake router and background task backend have separate settings. Restart the voice session after changing configuration.
+The foreground voice, wake router, scout and background task backend have separate settings. A meeting started from
+the launcher inherits the settings its background web service read when it started, so restart that service after
+changing `.env`; a command-line session reads them at each start.
 
 If workspace startup fails, voice can continue without sharing. Check `.runtime/workspace-services/backend.log` and `frontend.log`; a fresh clone needs `npm --prefix frontend ci` before automatic startup. For admission, permissions, or audio problems, see [Zoom setup](docs/zoom-macos.md) and [Realtime operation](docs/realtime.md).
 
@@ -134,40 +173,49 @@ If workspace startup fails, voice can continue without sharing. Check `.runtime/
 
 ## Under the hood
 
-The voice agent participates in the conversation. The background agent does the longer work. They share task results without making the meeting wait.
+Two tracks run side by side. In front, a gate decides whether a turn is for Sparkie, and one voice answers, stopping
+as soon as someone talks over it. Behind, a task center runs workers in parallel, and the scout reads the whole
+meeting, keeps a list of open items and steers the workers. Results come back to the voice and the board without
+making the meeting wait.
 
 ```mermaid
 flowchart LR
     Z[Zoom participants] --> A[Per-participant audio]
-    A --> D[Deepgram transcripts]
-    A --> S[Realtime semantic VAD]
+    A --> D[Transcripts]
+    A --> S[End-of-turn detection]
     D --> T[Completed human turn]
     S --> T
-    T --> W[Contextual wake routing]
-    W --> R[Realtime voice agent]
-    R -->|Spoken reply| Z
-    R -->|Delegate or update| B[Devin / Codex worker]
-    B -->|Task result| R
+    T --> W[Wake gate]
+    W --> R[Realtime voice]
+    R -->|Guarded reply| Z
+    R -->|Hand off| C[Task center]
+    T --> SC[Scout and item list]
+    SC -->|Start, revise, cancel| C
+    C --> B[Codex workers]
+    B -->|Result| R
     B --> F[Documents, images, files]
-    F --> U[Shared workspace]
+    F --> U[Live board]
     R -->|Present or hide| U
-    U -->|Zoom screen share| Z
+    U -->|Video tile or screen share| Z
     classDef voice fill:#e9f0e5,stroke:#315646,color:#17392b
     classDef work fill:#fff0d1,stroke:#a7732a,color:#51370e
     class Z,A,D,S,T,W,R voice
-    class B,F,U work
+    class C,SC,B,F,U work
 ```
 
 | Role | Current example configuration |
 | --- | --- |
-| Meeting presence, audio, and sharing | Zoom Meeting SDK |
-| Human transcription | Deepgram `nova-3` · `en-US` |
-| Voice and semantic turn completion | `gpt-realtime-2.1` · medium semantic eagerness |
-| Wake / reply decision | Gemini 3.5 Flash Minimal via Devin · `gemini-3-5-flash-minimal` |
-| Background execution | Devin SWE 1.6 Fast · `swe-1-6-fast`, or Codex CLI |
-| Artifact board | Python workspace service + Vite frontend |
+| Meeting presence, audio, and sharing | Zoom Meeting SDK, native macOS helper |
+| Joining a meeting | Launcher page (`sparkie app`), one session per meeting |
+| Human transcription | OpenAI `gpt-4o-mini-transcribe` per participant (Deepgram `nova-3` optional) |
+| Voice | `gpt-realtime-2.1` |
+| End of a human turn | OpenAI server VAD on each participant's transcription (semantic VAD on the Deepgram path) |
+| Wake / reply decision | GPT-6 Luna via OpenRouter · `openai/gpt-6-luna`, with the last eight turns as context |
+| Scout (`SPARKIE_SCOUT=work`) | One Codex app-server thread · `gpt-6.2-sol` |
+| Background execution | Codex app-server workers · `gpt-6.2-sol`, medium reasoning (Claude or Devin optional) |
+| Live board | Python workspace service + Vite frontend |
 
-Provider adapters are separate from [shared contracts](docs/interfaces.md). The worker receives finalized meeting context when a task is delegated; send later decisions as an explicit update or follow-up.
+Provider adapters are separate from [shared contracts](docs/interfaces.md). The voice hands a request straight to the task center; the scout sends later decisions to a running worker as a revision or a cancellation.
 
 ### Execution and data
 
@@ -181,9 +229,11 @@ Real Zoom sessions have demonstrated audible replies, human interruption, false-
 
 - **Primary path:** macOS Zoom in English. Linux has different input and sharing behavior.
 - **Audio in, artifacts out:** Sparkie can share its workspace; it does not inspect other participants’ video or shared screens.
-- **Speech remains probabilistic:** semantic completion and wake routing can misjudge a turn. Separate Zoom tracks exclude Sparkie’s own SDK track, but speakers can feed acoustic echo back through a human microphone.
+- **Speech remains probabilistic:** semantic completion and wake routing can misjudge a turn, and a short “okay” or “yes” still stops Sparkie mid-sentence.
+- **Echo:** Sparkie's helper keeps its own copy of the meeting audio silent, so running Zoom and Sparkie on one computer no longer plays the meeting twice. Ordinary speaker-to-microphone echo is left to Zoom's echo cancellation, and two devices in one room can still pick up each other.
+- **Meetings:** until Zoom approves the app, Sparkie joins only meetings hosted by the account that owns it.
 - **Recovery is limited:** participant-input failures stop automatic speech and record a coverage gap; Realtime does not automatically reconnect.
-- **Integrations are explicit:** email delivery and unsolicited participation are outside the current demo. External actions depend on available tools and a delegated request.
+- **Integrations are explicit:** email delivery is outside the current demo. External actions depend on available tools and a delegated request; the scout's own initiative stays within `SPARKIE_SCOUT_INITIATIVE`.
 
 ## Explore and contribute
 

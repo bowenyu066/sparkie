@@ -26,6 +26,7 @@ from .semantic_turns import SEMANTIC_EAGERNESS, SemanticTurnEars
 from .tinker_voice import TinkerVoiceAgent, TINKER_VOICE_MODEL
 from .voice_config import macos_tts_available, voice_configuration
 from .workspace_services import WorkspaceServices
+from .zoom_config import parse_meeting
 from .board import BoardFeed
 from .screen_share import ScreenShare
 
@@ -297,6 +298,19 @@ async def run(args):
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
+    # Started by the launcher, which holds stdin open and sends nothing: when it closes, nobody can
+    # stop this session any more, so it ends (from the waiting room too) rather than stay in the meeting.
+    supervised = os.getenv('SPARKIE_STOP_ON_STDIN_CLOSE') == '1'
+    async def supervisor():
+        reader = asyncio.StreamReader(limit=16384)
+        transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        try:
+            while await reader.readline():
+                pass
+            emit('supervisor_gone')
+            stop.set()
+        finally:
+            transport.close()
     async def frames(queue):
         while True:
             frame = await queue.get()
@@ -406,7 +420,7 @@ async def run(args):
                     raise
         finally:
             transport.close()
-    running = []
+    running = [asyncio.create_task(supervisor())] if supervised else []
     reason = 'completed'
     failure = None
     sharing_prepared = True
@@ -431,6 +445,11 @@ async def run(args):
                 return 0
             sharing_prepared = preparing.result()
         external = os.getenv('ZOOM_MEETING_ID') if transport_name == 'zoom' else session_id
+        if transport_name == 'zoom' and external:
+            try:
+                external = parse_meeting(external)[0]  # a link and a typed number open the same workspace
+            except ValueError:
+                external = session_id  # never keep an unparsed link, which may carry a passcode
         kind = {'zoom': 'zoom_uuid', 'local': 'local_mic'}.get(transport_name, 'browser')
         # A reused meeting number reopens the same workspace; reset gives each
         # join a fresh canvas instead of appending to the previous session.
@@ -515,7 +534,7 @@ async def run(args):
                      hint='Workspace startup failed; inspect workspace_services_failed before restarting the session.')
         capturer = asyncio.create_task(capture())
         sender = asyncio.create_task(send_audio())
-        control = asyncio.create_task(controls())
+        control = asyncio.create_task(stop.wait() if supervised else controls())
         notifier = asyncio.create_task(agent.notify_tasks())
         running.extend([capturer, sender, control, notifier])
         done, _ = await asyncio.wait([rt, capturer, sender, stopper, notifier], return_when=asyncio.FIRST_COMPLETED)
