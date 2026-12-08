@@ -389,7 +389,65 @@ cancels the workers and links each one to its item.
 - **Shutdown.** Worker actions stop as soon as the meeting ends, before the task center closes.
 - Replays have no live voice, so a scripted Sparkie line may carry `"handoff": {"request", "title"}`;
   `--mode work` uses dry workers by default (`--worker claude` runs real ones) and a stand-in voice that
-  says a speak request word for word after 0.75 s of quiet.
+  says a speak request word for word after 0.75 s of quiet. `--initiative` picks the level.
+
+### Junior initiative
+
+`SPARKIE_DISPATCHER_INITIATIVE=junior` makes the work-mode dispatcher act like a fast junior engineer whose
+own judgment has little authority. The model judges the meeting; code enforces the rules below.
+
+- **Item fields.** An item is a `need` (default) or a `claim` (`"kind": "claim"`: a statement of fact the
+  model doubts; always `noticed` and owned by nobody). A need may carry `blocking`, a `task_type`
+  (`lookup`, `read_files`, `compute`, `run_script`, `draft`, or `other` for creative or large work) and,
+  when a person owns it, `owner_when` (`now` or `later`). An answer to an offer may cite `response_line`.
+  Other levels accept these fields and ignore them.
+- **Work.** Consent first: unrequested work starts at once, research access only, only for a claim
+  (a silent check). A need starts only after a yes to an offer (`not_requested` otherwise); a direct
+  request belongs to the voice. A look-up on a person's need never takes it over: the owner stays.
+- **Whose yes counts.** On a need a person owns, an accepted offer counts (full access, a spoken result)
+  only when its `response_line` is a human line spoken by that owner.
+- **Offers.** Only for a blocking need of a junior task type (noncreative: pure implementation, no
+  choice of approach), even one a person took on for `later`, never one a person is doing `now`; once
+  per need; at most six an hour. Without fast checks, none for 600 s after two declined offers in a
+  row. A silent check nobody accepted is never spoken (`not_accepted`).
+- **Corrections of people** (`fact_correction`). Code appends a verdict format to every claim check and
+  parses the last line of the result into `task.verdict`. A correction is refused (`no_evidence`) unless
+  the check completed with `"verdict": "contradicted"` and a source; it is said at most once per claim.
+  More than 30 s after the claim, the request must name in `affects` the need or decision it changes,
+  or it is refused (`moved_on`); this is checked again right before the voice talks.
+
+### Fast checks
+
+`SPARKIE_FAST_MODEL` (`jev`, the default, `luna`, or `off`) names a model that answers typed yes/no
+questions about new transcript lines: Jev (`typesafe/jev-1.14` on OpenRouter's `/api/alpha/decisions`,
+about 0.1 s) or gpt-6-luna (OpenRouter chat, about 0.8 s). A missing `OPENROUTER_API_KEY` stops Sparkie
+with an error; there is no silent fallback to another model. The slow dispatcher decides what to do; a
+fast check only tells code whether a condition now holds, and code acts. A check can drop, hold, release,
+start or cancel what the dispatcher prepared, never invent speech.
+
+Each check is a *watch*: what Sparkie holds, the eight lines before as already handled, the new lines,
+and a few atomic questions (an answer above 0.5 counts as yes). One check per watch runs at a time;
+the next covers whatever arrived meanwhile.
+
+- **Wake** (`SPARKIE_WAKE_ROUTER=fast`, the default unless the fast model is `off`): does the turn call
+  for Sparkie, is it meant for other people. A failed check uses local rules for that turn.
+- **Plan.** In work mode a speak action may carry `drop_if` (up to three conditions, any one drops the
+  request), `deliver_when` (a cue that releases a held request, kept up to 600 s, with optional
+  `unanswered_for_s` up to 10 s of quiet), and on an offer `on_yes` (`{title, brief, model?, ask?}`: the
+  right person's yes starts the worker at once; with `ask` the voice first asks that follow-up and the
+  answer is appended to the brief). Every request is also dropped once the
+  room settles its item. Several requests may wait, one per item; they are checked against new lines
+  instead of waiting for the dispatcher to catch up. If a plan check fails, delivery waits for the
+  dispatcher to be idle, as without fast checks.
+- **Reply.** After an offer or follow-up, code records said, the yes or no and its line (`accepted` or
+  `declined`), and runs `on_yes`.
+- **Task.** A worker the room accepted is cancelled when the room says it is no longer needed.
+- **Room.** Sparkie holds back on offers, or on all unprompted speech, for 600 s when the room asks it
+  to (judged with Sparkie's recent offers and their answers, so banter such as "stop it" to a person
+  does not count); an invitation lifts it. This replaces the two-declines pause.
+
+`SPARKIE_DISPATCHER_CONTEXT` names an optional briefing file (up to 20,000 characters) the work-mode
+dispatcher reads before the meeting; workers are told never to cite it as evidence.
 
 ### Speech to text
 

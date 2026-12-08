@@ -22,6 +22,7 @@ import signal
 import tempfile
 
 from .dispatcher import Dispatcher, DispatcherError, MeetingTranscript
+from .fast import configured_fast_model
 from .items import ItemList
 
 
@@ -31,6 +32,7 @@ CODEX_DISABLED_FEATURES = ('shell_tool', 'unified_exec', 'apps', 'plugins', 'bro
                            'computer_use', 'image_generation', 'skill_search', 'tool_suggest')
 MAX_SESSION_CHARS = 400_000
 STREAM_LIMIT = 8 * 2**20
+MAX_BRIEFING = 20_000  # characters of pre-meeting background
 
 
 def _login_env(*keys):
@@ -244,7 +246,9 @@ def configured_dispatcher(directory, emit, env=None, tasks=None):
     Work mode also starts background workers through the given task center. Unset or "off"
     returns None, so the live session is unchanged. SPARKIE_DISPATCHER_DRAIN_SECONDS
     (default 5) bounds how long shutdown waits for the last lines to be read. SPARKIE_DISPATCHER_INITIATIVE
-    is quiet, limited (default) or full; SPARKIE_DISPATCHER_PROACTIVE=1 is an older spelling of full.
+    is quiet, limited (default), full or junior; SPARKIE_DISPATCHER_PROACTIVE=1 is an older spelling of full.
+    Work mode runs the fast checks on SPARKIE_FAST_MODEL (see fast.py). SPARKIE_DISPATCHER_CONTEXT optionally
+    names a file of background the dispatcher reads before the meeting, as a junior engineer would.
     """
     env = os.environ if env is None else env
     mode = env.get('SPARKIE_DISPATCHER') or 'off'
@@ -257,7 +261,19 @@ def configured_dispatcher(directory, emit, env=None, tasks=None):
         raise ValueError('SPARKIE_DISPATCHER_DRAIN_SECONDS must be between 0 and 30')
     initiative = (env.get('SPARKIE_DISPATCHER_INITIATIVE') or '').strip().lower() or (
         'full' if (env.get('SPARKIE_DISPATCHER_PROACTIVE') or '0') == '1' else 'limited')
+    fast = configured_fast_model(env) if mode == 'work' else None
     dispatcher = Dispatcher(configured_dispatcher_backend(env), ItemList(directory, emit), MeetingTranscript(), emit,
-                            mode=mode, tasks=tasks, initiative=initiative)
+                            mode=mode, tasks=tasks, initiative=initiative, fast=fast,
+                            briefing=read_briefing(env.get('SPARKIE_DISPATCHER_CONTEXT')))
     dispatcher.drain_seconds = drain
     return dispatcher
+
+
+def read_briefing(path):
+    """The optional pre-meeting background file, or None."""
+    if not path:
+        return None
+    text = Path(path).read_text()
+    if len(text) > MAX_BRIEFING:
+        raise ValueError(f'SPARKIE_DISPATCHER_CONTEXT is longer than {MAX_BRIEFING} characters')
+    return text.strip() or None

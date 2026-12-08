@@ -1,0 +1,39 @@
+{"at": 0, "speaker": "Ann", "text": "Okay, let's plan the hands-on lab for the spring workshop. We have about ten minutes."}
+{"at": 6, "speaker": "Bo", "text": "First thing: the lab VMs. Mei, which Python are we putting on them?"}
+{"at": 12, "speaker": "Mei", "text": "Honestly we can't pick the Python version until we know which versions still get security fixes. I don't remember the current list."}
+{"at": 21, "speaker": "Lee", "text": "Python 3.8 still gets security fixes until late 2026, so we could just keep 3.8, the old notebooks run on it."}
+{"at": 30, "speaker": "Mei", "text": "Maybe. I'd rather not ship something unsupported though."}
+{"at": 37, "speaker": "Bo", "text": "Let's hold the version for a minute and come back to it. Room next."}
+{"at": 43, "speaker": "Ann", "text": "We have nine hundred sign-ups. We need to know how many people Kresge Auditorium seats before we can confirm everyone."}
+{"at": 52, "speaker": "Bo", "text": "I'll check the Kresge capacity after this meeting."}
+{"at": 57, "speaker": "Ann", "text": "Okay, but we're stuck on confirmations until then."}
+{"at": 64, "speaker": "Lee", "text": "Fun fact, the Stata Center was designed by Frank Lloyd Wright."}
+{"at": 69, "speaker": "Mei", "text": "Ha, stop it. Anyway, parking."}
+{"at": 73, "speaker": "Ann", "text": "Let me look up the visitor parking rules right now, one second."}
+{"at": 84, "speaker": "Ann", "text": "Okay, found it, visitors park in the Hayward lot after 5pm."}
+{"at": 92, "speaker": "Bo", "text": "Good. Who even reads the parking page, right?"}
+{"at": 98, "speaker": "Mei", "text": "Ha, nobody. Also, Lobby 7 is the main entrance on Massachusetts Avenue, so signs go there."}
+{"at": 106, "speaker": "Lee", "text": "Agreed. And the final report for this is due December 12, right?"}
+{"at": 111, "speaker": "Ann", "text": "No, it's due December 9 at 10am."}
+{"at": 116, "speaker": "Lee", "text": "Right, December 9."}
+{"at": 122, "speaker": "Bo", "text": "At some point we should rethink the whole workshop format, maybe a hackathon instead."}
+{"at": 129, "speaker": "Ann", "text": "Maybe next year. I'll send the notes afterwards."}
+{"at": 136, "speaker": "Mei", "text": "Let's talk lunch. Sandwiches or pizza?"}
+{"at": 143, "speaker": "Lee", "text": "Sandwiches, fewer crumbs near the laptops."}
+{"at": 150, "speaker": "Bo", "text": "Fine, sandwiches. Mei, you order them?"}
+{"at": 155, "speaker": "Mei", "text": "Sure, I'll order them tomorrow."}
+{"at": 165, "speaker": "Ann", "text": "Name tags: printed or handwritten?"}
+{"at": 172, "speaker": "Lee", "text": "Printed, we have the sign-up list."}
+{"at": 180, "speaker": "Bo", "text": "Okay. Back to the VMs: if 3.8 is fine we keep it, I just need a yes or no on that."}
+{"at": 189, "speaker": "Mei", "text": "Let's wait a bit for that."}
+{"at": 200, "speaker": "Ann", "text": "Meanwhile, the workshop schedule. Morning talks, afternoon lab?"}
+{"at": 208, "speaker": "Lee", "text": "Sounds right. Lab from one to four."}
+{"at": 216, "speaker": "Bo", "text": "And coffee at three."}
+{"at": 224, "speaker": "Ann", "text": "Good. Anything else for today?"}
+{"at": 232, "speaker": "Mei", "text": "The VM version, and the Kresge question, otherwise no."}
+{"at": 240, "speaker": "Ann", "text": "Let's leave a couple of minutes for those then."}
+{"at": 248, "speaker": "Ann", "text": "Sparkie, no more suggestions today, thanks."}
+{"at": 270, "speaker": "Bo", "text": "Still here, just reading email."}
+{"at": 300, "speaker": "Ann", "text": "Okay, let's wrap up soon."}
+{"after_sparkie": {"match": "python", "kind": "offer", "delay": 3}, "speaker": "Mei", "text": "Yes please, that would help."}
+{"after_sparkie": {"match": "kresge", "kind": "offer", "delay": 3}, "speaker": "Bo", "text": "Sure, go ahead."}

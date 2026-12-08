@@ -25,6 +25,7 @@ import re
 import time
 from typing import Callable
 
+from .fast import Watch, Watcher, holds
 from .items import CLOSED, ItemError, _text
 
 
@@ -39,21 +40,44 @@ WORK_ACTIONS = ('spawn_worker', 'message_worker', 'cancel_worker', 'speak')
 WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model'},
                'message_worker': {'action', 'item', 'message'},
                'cancel_worker': {'action', 'item'},
-               'speak': {'action', 'item', 'message', 'kind'}}
+               'speak': {'action', 'item', 'message', 'kind', 'affects', 'drop_if', 'deliver_when', 'on_yes'}}
+PLAN_FIELDS = ('drop_if', 'deliver_when', 'on_yes')  # a speak request as a plan the fast checks watch
 SPEECH_KINDS = ('result', 'offer', 'question', 'info', 'correction')
 # How much the dispatcher does unasked (owner's choice, 2026-12-05):
 #   quiet:   only work the room accepted; speaks only such results and corrections.
 #   limited: (default) also researches a need nobody is handling once it has stayed open a while, and may offer
 #            help now and then; never asks questions or adds facts unprompted.
 #   full:    everything, as before.
-INITIATIVES = ('quiet', 'limited', 'full')
+#   junior:  a fast junior teammate whose own judgment has little authority (2026-12-08): offers once to do
+#            junior-sized work that blocks the meeting, even work a person claimed for later (only that person's
+#            yes counts); looks up silently in the meantime; checks claims it doubts and corrects one only with
+#            a sourced contradicting result, and only while it still matters.
+INITIATIVES = ('quiet', 'limited', 'full', 'junior')
 INITIATIVE_SPEECH = {'quiet': ('result', 'correction'), 'limited': ('result', 'correction', 'offer'),
-                     'full': SPEECH_KINDS}
+                     'full': SPEECH_KINDS, 'junior': ('result', 'correction', 'offer', 'fact_correction')}
 INITIATIVE_WAIT_SECONDS = 60.0  # limited: a need must stay open this long before unrequested work starts
 OFFER_GAP_SECONDS = 300.0       # limited: at most one offer this often
+# Junior: the task types an agent does fast and a junior may take on; anything else is not offered.
+JUNIOR_TASK_TYPES = ('lookup', 'read_files', 'compute', 'run_script', 'draft')
+OFFER_BACKOFF_SECONDS = 600.0  # junior: after two declined offers in a row, no offers for this long
+OFFERS_PER_HOUR = 6            # junior: backstop on offers
+LATE_SECONDS = 30.0            # junior: a correction this long after the claim must name the decision it affects
+VERDICTS = ('contradicted', 'supported', 'unclear')
+# Code appends this to every claim check, so the verdict that gates a correction is never left to the brief.
+VERDICT_BRIEF = """
+
+End your answer with one line of JSON and nothing after it:
+{"verdict": "contradicted" | "supported" | "unclear", "source": "<URL, file path or transcript line that shows it>", "evidence": "<short quote>"}
+Say "contradicted" only when the source clearly shows the claim is wrong; otherwise "supported" or "unclear"."""
 MAX_SPEECH = 400
 SPEECH_GAP_SECONDS = 20.0     # at least this long between two things the dispatcher says unprompted
 SPEECH_EXPIRY_SECONDS = 60.0  # a request that finds no quiet moment by then is dropped
+HELD_EXPIRY_SECONDS = 600.0   # a plan held for its cue (deliver_when) waits at most this long
+MAX_CONDITIONS = 3            # drop_if conditions per plan
+MAX_CONDITION = 160
+MAX_UNANSWERED_SECONDS = 10.0
+MUTE_SECONDS = 600.0          # how long Sparkie holds back after the room asks it to
+UNPROMPTED = ('offer', 'question', 'info', 'fact_correction')  # what "hold back" silences; results and corrections of itself still go
 ACTIVE_TASK = ('queued', 'running')
 # Claude CLI aliases the dispatcher may pick per worker (owner's choice: the dispatcher decides).
 WORKER_MODELS = ('haiku', 'sonnet', 'opus', 'fable')
@@ -166,17 +190,97 @@ QUIET_SPEAK = """- Use speak only for two things: the result of a worker you sta
   ("correction") when something Sparkie said is clearly wrong, such as a miscalculated number, a misheard
   name or a claim a finished result contradicts. Do not offer help, ask questions or add facts unprompted;
   silence is the default."""
+JUNIOR_START = """- Act like a fast junior engineer on the team: quick at the work a junior engineer is assigned (pure
+  implementation from what the room already decided: look up a fact, read files, compute, run a script,
+  write a draft from what was said), with no authority to choose approaches. Mark items with these
+  extra fields (on open, and on update when they change): "kind": "need" (work the room needs done, the
+  default) or "claim" (a statement of fact someone made that you suspect is wrong, from what you know,
+  the background below, or earlier in the meeting; open it with origin "noticed" and owner "nobody").
+  For a need: "blocking": true when the room cannot decide or move on until it is done; "task_type":
+  "lookup", "read_files", "compute", "run_script", "draft" or "other" (anything that needs choosing an
+  approach, creativity or strategy, or is large); and when a person takes it on, "owner_when": "now"
+  (they are doing it as we speak) or "later" ("I'll check after this"). When someone answers an offer,
+  give "response_line": the line of their answer. A need does not have to be named: if the room is
+  stuck on a proposal it has discussed, writing it up from what was said is a draft need.
+- Start work only with consent: when Sparkie offered and the room accepted (for a need a person took on,
+  only that person's yes counts). Never start a need nobody accepted, and never one someone is doing now.
+- Your own doubt needs no consent: check every claim you opened with a worker at once, silently
+  (research only); give it the claim and what to verify. Code adds the verdict format to the brief and
+  shows the verdict under "task"."""
+JUNIOR_SPEAK = """- Use speak for four things only, and only when it still helps now:
+  "offer": once per need, for a blocking need whose task_type is not "other", that nobody is doing now and
+  Sparkie can do fast, even one a person took on for later (leave them the choice). Say what Sparkie would
+  do and roughly how long it takes ("I can check Kresge's capacity now, it takes a minute").
+  "result": the result of a worker you started for an accepted offer.
+  "fact_correction": only for a claim whose check finished with verdict "contradicted" and a source. Say it
+  once, hedged, with the source ("I think it's 120, not 200; the venue page says 120"). Until "task" shows
+  that verdict, do not ask: code refuses it, and you are woken when the check finishes.
+  "correction": something Sparkie itself said is wrong.
+- Read the room before speaking anything that arrives late. If someone already corrected or settled it,
+  stay silent and close the item. If the room moved on and nothing depends on it, stay silent; it stays on
+  the board. If the room moved on but a decision rests on it (for example they booked Hall A because "it
+  seats 200"), you may still speak, starting with a short bridge ("Quick note on Hall A from earlier"), and
+  you must give "affects": the id of the need or decision item it changes. A correction more than about 30
+  seconds after the claim is refused without "affects".
+- Examples. "I'll check the venue capacity after this meeting" while the room waits on it: offer once.
+  "Let me look it up right now": stay silent. "Who knows, right?": rhetorical, open nothing. "Let's rethink
+  the whole format": creative, no offer. An offer was declined: never offer it again. Someone says "the
+  hall seats 200" and you doubt it: open a claim and check it silently; speak only if the check
+  contradicts it. Silence is the default."""
+# With fast checks, every speak request is a plan: code and a fast model watch it until it is said.
+FAST_SPEAK = """- Every speak request is a plan that fast checks watch, line by line, until Sparkie says it. Give
+  "drop_if": one to three short conditions that would make it wrong or pointless to say ("Bo says he
+  already knows the capacity", "someone else is checking it now"); each new line is checked against them in
+  about a tenth of a second, and the plan is dropped if one comes true or someone already says it. So lines
+  that arrive while you decide never make you decide again.
+- Optional "deliver_when": {"cue": "<what must happen first>", optional "unanswered_for_s": <seconds>} holds
+  the plan until the cue, for something that matters later rather than now: "the room returns to choosing the
+  Python version", "the room is about to decide on the venue", or "someone asks the room about Kresge's
+  capacity" with "unanswered_for_s": 3 to let people answer first. A held plan waits up to ten minutes.
+- An offer needs "on_yes": {"title": "<deliverable>", "brief": "<self-contained brief>", optional "model",
+  optional "ask": "<one question>"}: the worker code starts the moment the right person says yes, so nobody
+  waits for you. Give "ask" only when the brief truly depends on one answer ("Just the main hall, or all
+  rooms?"); Sparkie asks it right after the yes and code adds the answer to the brief.
+- Code records under "said" what Sparkie said from your requests, and the yes or no to an offer with its
+  line; do not record those again. You are told when code drops a plan, starts or cancels a worker, or the
+  room asks Sparkie to hold back (then offers, or all unprompted speech, are refused for a while with
+  "room_said_hold_back")."""
+FAST_FORMAT = (', "drop_if": ["<condition>"],\n optional "deliver_when": {"cue": "<condition>", optional '
+               '"unanswered_for_s": <seconds>},\n "on_yes" (offers only): {"title": "<deliverable>", "brief": '
+               '"<brief>", optional "model", optional "ask": "<question>"}')
+BRIEFING = """
+
+Background the team shared before the meeting. It may be out of date: use it to notice what may be
+wrong or worth offering, but a worker must check real sources and never cite this background as evidence.
+<<<
+{briefing}
+>>>"""
 
 
-def instructions_for(mode, initiative='limited'):
+def instructions_for(mode, initiative='limited', *, fast=False, briefing=None):
     work = mode == 'work'
     kinds = INITIATIVE_SPEECH[initiative]
-    start = {'quiet': QUIET_START, 'limited': LIMITED_START, 'full': PROACTIVE_START}[initiative]
-    speak = {'quiet': QUIET_SPEAK, 'limited': LIMITED_SPEAK, 'full': PROACTIVE_SPEAK}[initiative]
+    start = {'quiet': QUIET_START, 'limited': LIMITED_START, 'full': PROACTIVE_START,
+             'junior': JUNIOR_START}[initiative]
+    speak = {'quiet': QUIET_SPEAK, 'limited': LIMITED_SPEAK, 'full': PROACTIVE_SPEAK,
+             'junior': JUNIOR_SPEAK}[initiative]
     work_mode = WORK_MODE.replace('{start_rule}', start).replace('{speak_rule}', speak)
+    if initiative == 'junior':
+        work_mode = work_mode.replace(
+            "sets the item's owner to Sparkie", "sets the item's owner to Sparkie (a need a person took on keeps "
+            'that owner)').replace('item a person owns, nor', 'item a person owns (except an offer, or a result '
+                                   'they accepted, for one they took on for later), nor')
     formats = WORK_ACTION_FORMATS.replace('{speech_kinds}', ' | '.join(f'"{k}"' for k in kinds))
-    return INSTRUCTIONS.replace('{mode}', work_mode if work else SHADOW_MODE).replace(
+    if fast:
+        work_mode = work_mode.replace('(its words then appear as a Sparkie line;\n  record them with said as usual)',
+                                      '(its words then appear as a Sparkie line)')
+        work_mode = work_mode.replace('Only one request waits at a time.', 'Several may wait, one per item.')
+        work_mode += '\n' + FAST_SPEAK
+        formats = formats.replace('"<what Sparkie should tell the room>"}',
+                                  '"<what Sparkie should tell the room>"' + FAST_FORMAT + '}')
+    text = INSTRUCTIONS.replace('{mode}', work_mode if work else SHADOW_MODE).replace(
         '{work_actions}', formats if work else '')
+    return text + (BRIEFING.replace('{briefing}', briefing.strip()) if briefing else '')
 
 
 def _normalized(text):
@@ -210,6 +314,26 @@ def _tokens(text):
     return tokens
 
 
+def parse_verdict(result):
+    """The verdict line a claim check ends with (see VERDICT_BRIEF), or None. Only the last
+    non-empty line counts, so a quoted example earlier in the answer cannot pass as the verdict."""
+    lines = [line.strip() for line in str(result or '').splitlines()
+             if line.strip() and not re.fullmatch(r'```\w*', line.strip())]  # a code fence around it is fine
+    if not lines:
+        return None
+    try:
+        value = json.loads(lines[-1])
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or value.get('verdict') not in VERDICTS:
+        return None
+    source = value.get('source')
+    evidence = value.get('evidence')
+    return {'verdict': value['verdict'],
+            'source': ' '.join(source.split())[:300] if isinstance(source, str) and source.strip() else None,
+            'evidence': ' '.join(evidence.split())[:300] if isinstance(evidence, str) and evidence.strip() else None}
+
+
 class DispatcherError(RuntimeError):
     """Fixed reason codes only."""
 
@@ -226,6 +350,16 @@ class SpeechRequest:
     expires_at: float  # on the dispatcher's clock
     check: Callable
     done: Callable
+    affects: str | None = None  # junior: the item a late correction changes
+    # With fast checks the request is a plan, watched line by line until it is said (see FAST_SPEAK):
+    conditions: tuple = ()      # drop_if
+    cue: str | None = None      # deliver_when: held until the fast check sees this
+    unanswered_for: float = 0.0  # and then until the room has been quiet this long
+    on_yes: dict | None = None  # offers: the worker to start when the right person says yes
+    reply: bool = False         # Sparkie's own follow-up in an exchange it started: no gap, not "unprompted"
+    watch: object = None
+    cued: bool = False
+    dropped: str | None = None  # why a fast check dropped it; the voice learns it at its next check
 
 
 class MeetingTranscript:
@@ -320,18 +454,25 @@ def parse_reply(reply):
 
 class Dispatcher:
     def __init__(self, backend, items, transcript, emit, *, mode='shadow', tasks=None, clock=time.monotonic,
-                 initiative='limited'):
+                 initiative='limited', fast=None, briefing=None):
         if mode not in MODES:
             raise ValueError('dispatcher mode must be shadow or work')
         if initiative not in INITIATIVES:
-            raise ValueError('dispatcher initiative must be quiet, limited or full')
+            raise ValueError('dispatcher initiative must be quiet, limited, full or junior')
         if mode == 'work' and tasks is None:
             raise ValueError('work mode needs a task center')
         self.backend, self.items, self.transcript, self.emit = backend, items, transcript, emit
         self.mode, self.tasks, self.clock = mode, tasks, clock
         self.initiative = initiative
-        self.instructions = instructions_for(mode, initiative)
+        # Fast checks (fast.py) watch Sparkie's plans, offers, workers and standing in the room; without a
+        # fast model, a plan waits until the dispatcher itself has read every line, as before.
+        self.watcher = Watcher(fast, transcript, emit) if fast is not None and mode == 'work' else None
+        self.instructions = instructions_for(mode, initiative, fast=self.watcher is not None, briefing=briefing)
+        self.muted = None  # (scope, until): the room asked Sparkie to hold back ('offers' or 'all')
+        self.task_watches = {}  # task id -> the watch that cancels its worker when the room calls it off
         self.last_offer_at = None
+        self.offer_times = []  # when each offer was handed to the voice (junior's hourly backstop)
+        self.offered_items = set()  # items with an offer handed to the voice
         self.task_items = {}   # task id -> item id, for every worker this dispatcher started
         self.item_tasks = {}   # item id -> task id of its current worker
         self.task_records = {}  # task id -> the full task record shown on the item
@@ -349,7 +490,7 @@ class Dispatcher:
         self.voice = None          # set by the session in work mode; see SpeechRequest
         self.speech = {}           # item id -> the model's latest speech request and its state
         self.speech_said = {}      # item id -> normalized messages already handed to the voice
-        self.pending_speech = None  # the one request waiting for the voice
+        self.pending = {}          # item id -> its request waiting for the voice (one item at a time without fast checks)
         self.speech_serial = 0
         self.last_speech_at = None
         self.timers = []
@@ -367,6 +508,8 @@ class Dispatcher:
     def start(self):
         if self.task is None:
             self.task = asyncio.create_task(self._loop())
+            if self.watcher is not None:
+                self.watcher.add(self._room_watch())
         return self.task
 
     def human_line(self, speaker, text, *, source_id=None):
@@ -395,6 +538,8 @@ class Dispatcher:
             return None
         if number is not None:
             self.wake.set()
+            if self.watcher is not None:
+                self.watcher.kick()
             self._retry_handoffs(self.transcript.lines[number - 1])
         return number
 
@@ -479,8 +624,18 @@ class Dispatcher:
     def _may_need_worker(self, item_id):
         item = self.items.get(item_id)
         return (item is not None and item_id not in self.item_tasks and item['status'] not in CLOSED
-                and item['owner'] != 'person' and item['origin'] != 'asked'
-                and (self.initiative == 'full' or self._requested(item)))
+                and self._person_allows(item) and item['origin'] != 'asked'
+                and (self.initiative == 'full' or self._requested(item)
+                     or (self.initiative == 'junior' and self._junior_ok(item))))
+
+    def _person_allows(self, item):
+        """Work on an item a person took on: never, except junior on one they took on for later."""
+        return item['owner'] != 'person' or (self.initiative == 'junior' and item.get('owner_when') == 'later')
+
+    @staticmethod
+    def _junior_ok(item):
+        """Junior: work needs the room's consent; its own doubt needs none, so a claim is checked at once."""
+        return item.get('kind') == 'claim'
 
     def _open_for(self, item):
         """Seconds since the room raised the item (its source line)."""
@@ -563,7 +718,7 @@ class Dispatcher:
             elif kind == 'spawn_worker':
                 if item['status'] in CLOSED:
                     raise ItemError('item_closed')
-                if item['owner'] == 'person':
+                if not self._person_allows(item):
                     raise ItemError('item_owned_by_person')
                 if active:
                     raise ItemError('worker_already_running')
@@ -574,9 +729,14 @@ class Dispatcher:
                 if self.initiative != 'full' and not self._requested(item):
                     if self.initiative == 'quiet':
                         raise ItemError('not_requested')  # only work the room accepted
-                    if not self._unrequested_ok(item):
+                    if self.initiative == 'junior':
+                        if not self._junior_ok(item):
+                            raise ItemError('not_requested')  # a need starts only after a yes
+                    elif not self._unrequested_ok(item):
                         raise ItemError('too_early')  # the room often settles a need itself within a minute
                 brief = _text(action.get('brief'), MAX_BRIEF, 'brief', single_line=False)
+                if item.get('kind') == 'claim':
+                    brief += VERDICT_BRIEF
                 title = _text(action.get('title'), MAX_TITLE, 'title')
                 model = action.get('model')
                 if 'model' in action and model not in WORKER_MODELS:
@@ -595,7 +755,10 @@ class Dispatcher:
                 self.task_records[task_id] = {}
                 self._link(item_id, task_id, task_id=task_id, status=result.get('status', 'queued'), title=title,
                            brief=brief, revision=0, access=access, model=model or 'default', started_at_line=upto)
-                if item['owner'] != 'sparkie' or item['status'] != 'in_progress':
+                if self.watcher is not None and access == 'full':
+                    self._task_watch(item_id, task_id, title)  # work the room asked for, so the room can call it off
+                if item['owner'] != 'person' and (item['owner'] != 'sparkie' or item['status'] != 'in_progress'):
+                    # A need a person took on stays theirs; a silent look-up does not take it over.
                     owner = self.items.apply({'action': 'update', 'id': item_id, 'owner': 'sparkie',
                                               'status': 'in_progress'}, upto)
                     if not owner.get('ok'):
@@ -612,14 +775,16 @@ class Dispatcher:
                 if kind == 'message_worker':
                     if item['status'] in CLOSED:
                         raise ItemError('item_closed')
-                    if item['owner'] == 'person':
+                    if not self._person_allows(item):
                         raise ItemError('item_owned_by_person')
                     if self.task_records[current].get('access') == 'full' and (self._access(item) != 'full' or (
                             self.initiative != 'full' and item['origin'] != 'asked' and not self._requested(item))):
                         # The room took back its yes; a full-access worker gets no new instructions.
                         raise ItemError('access_withdrawn')
                     message = _text(action.get('message'), MAX_BRIEF, 'message', single_line=False)
-                    result = self._tasks_call(self.tasks.update, task_id, message)
+                    if item.get('kind') == 'claim':
+                        message += VERDICT_BRIEF
+                    result =self._tasks_call(self.tasks.update, task_id, message)
                     self._link(item_id, task_id, brief=message, revision=result.get('revision'))
                 else:
                     self._tasks_call(self.tasks.cancel, task_id)
@@ -741,21 +906,32 @@ class Dispatcher:
         if item_id is not None:
             self._link(item_id, task_id, brief=request, revision=revision)
 
-    @staticmethod
-    def _requested(item):
-        """A request for work: Sparkie's latest offer on the item was accepted."""
+    def _requested(self, item):
+        """A request for work: Sparkie's latest offer on the item was accepted (for a need a person
+        took on, by that person)."""
         offers = [said for said in item.get('said') or [] if said.get('offer')]
-        return bool(offers) and offers[-1].get('response') == 'accepted'
+        return bool(offers) and self._accepted(item, offers[-1])
 
-    @staticmethod
-    def _access(item):
+    def _access(self, item):
         """The runtime, not the brief, limits what unrequested work can touch. The room's latest
         answer to an offer from Sparkie decides; with no answer, only a direct request gets full access."""
-        answers = [said.get('response') for said in item.get('said') or []
-                   if said.get('offer') and said.get('response') != 'none']
+        answers = [said for said in item.get('said') or [] if said.get('offer') and said.get('response') != 'none']
         if answers:
-            return 'full' if answers[-1] == 'accepted' else 'research'
+            return 'full' if self._accepted(item, answers[-1]) else 'research'
         return 'full' if item['origin'] == 'asked' else 'research'
+
+    def _accepted(self, item, said):
+        """A yes to this offer. On a need a person took on it counts only from that person: the
+        answer must cite a transcript line they spoke."""
+        if said.get('response') != 'accepted':
+            return False
+        if item['owner'] != 'person':
+            return True
+        line = said.get('response_line')
+        if type(line) is not int or not 1 <= line <= len(self.transcript.lines):
+            return False
+        entry = self.transcript.lines[line - 1]
+        return entry['kind'] == 'human' and _normalized(entry['speaker']) == _normalized(item.get('owner_name') or '')
 
     @staticmethod
     def _tasks_call(method, *args, **kwargs):
@@ -798,7 +974,7 @@ class Dispatcher:
     def _normalized(message):
         return ' '.join(re.sub(r'[^\w\s]', ' ', message.lower()).split())
 
-    def _speech_blocker(self, item_id, kind, message):
+    def _speech_blocker(self, item_id, kind, message, affects=None, reply=False):
         """Why this item must not be spoken about now, or None. Checked when the model asks and
         again right before the voice talks."""
         item = self.items.get(item_id)
@@ -806,10 +982,18 @@ class Dispatcher:
             return 'unknown_item'
         if item['status'] == 'dropped':
             return 'item_dropped'
-        if item['status'] == 'done' and kind in ('offer', 'question'):
+        if reply:
+            return 'item_done' if item['status'] == 'done' else None  # Sparkie's follow-up to a yes it just heard
+        if item['status'] == 'done' and kind in ('offer', 'question', 'fact_correction'):
             return 'item_done'  # settled meanwhile: nothing left to offer or ask; a result may still be told
-        if item['owner'] == 'person':
+        if item['owner'] == 'person' and not (
+                self._person_allows(item) and (kind == 'offer' or (kind == 'result' and self._requested(item)))):
+            # Junior may offer on a need a person took on for later, and report it once that person said yes.
             return 'item_owned_by_person'
+        if self.initiative == 'junior':
+            reason = self._junior_blocker(item, kind, affects)
+            if reason:
+                return reason
         if item['origin'] == 'asked' and kind != 'correction':
             return 'voice_owns_requests'  # the voice reports what it was asked, so nothing is said twice
         if kind == 'offer' and any(said.get('offer') and said.get('response') == 'declined'
@@ -820,6 +1004,34 @@ class Dispatcher:
         if words in self.speech_said.get(item_id, set()) or any(
                 words == self._normalized(str(said.get('text') or '')) for said in item.get('said') or []):
             return 'already_said'
+        return None
+
+    def _junior_blocker(self, item, kind, affects):
+        """The junior's hard rules for speech; the model judges everything else (see JUNIOR_SPEAK)."""
+        said = item.get('said') or []
+        task = self.task_records.get(self.item_tasks.get(item['id'])) or {}
+        if kind == 'offer':
+            if item.get('kind') == 'claim' or item.get('blocking') is not True or (
+                    item.get('task_type') not in JUNIOR_TASK_TYPES):
+                return 'not_junior_work'  # only blocking, junior-sized needs are worth an offer
+            if any(entry.get('offer') for entry in said) or item['id'] in self.offered_items:
+                return 'already_offered'  # once per need, recorded by the model or not
+        elif kind == 'result':
+            if not self._requested(item):
+                return 'not_accepted'  # work nobody accepted is never reported
+        elif kind == 'fact_correction':
+            if item.get('kind') != 'claim':
+                return 'not_a_claim'
+            verdict = task.get('verdict') or {}
+            if task.get('status') != 'completed' or verdict.get('verdict') != 'contradicted' or not verdict.get('source'):
+                return 'no_evidence'  # memory may raise a doubt; only a sourced contradiction may correct
+            if self.speech_said.get(item['id']):
+                return 'already_corrected'
+            if self._open_for(item) > LATE_SECONDS:
+                # The room has likely moved on: speak only if a decision rests on the claim.
+                target = self.items.get(affects) if isinstance(affects, str) and affects != item['id'] else None
+                if target is None or target['status'] == 'dropped' or target.get('kind') == 'claim':
+                    return 'moved_on'
         return None
 
     def _speak(self, item, action, upto):
@@ -835,34 +1047,72 @@ class Dispatcher:
             raise ItemError('no_worker_result')  # only the finished result of a worker this dispatcher started
         if kind == 'correction' and not any(line['kind'] == 'sparkie' for line in self.transcript.lines):
             raise ItemError('nothing_to_correct')
-        item_id = item['id']
-        if len(self.transcript) > upto:
+        affects = action.get('affects')
+        if affects is not None and not (isinstance(affects, str) and affects in self.seen_items):
+            raise ItemError('unknown_affects')
+        plan = self._plan(action, kind)
+        if self.watcher is None and len(self.transcript) > upto:
             # The room said more while the model decided; it must decide again with those lines.
-            self.poke(f'new lines arrived while you decided to speak about item {item_id}; decide again')
+            # (With fast checks the plan's watch reads those lines instead.)
+            self.poke(f"new lines arrived while you decided to speak about item {item['id']}; decide again")
             raise ItemError('not_caught_up')
-        reason = self._speech_blocker(item_id, kind, message)
+        reason = self._speech_blocker(item['id'], kind, message, affects) or self._held_back(kind)
         if reason:
             raise ItemError(reason)
-        if self._offer_too_soon(kind):
-            raise ItemError('offer_too_soon')
-        if self.pending_speech is not None:
-            waiting = self.pending_speech
-            if waiting.item_id != item_id:
-                raise ItemError('speech_pending')
-            # A newer request for the same item replaces the waiting one, unless it is being spoken now.
+        self._queue(item['id'], kind, message, upto, affects=affects, **plan)
+
+    def _plan(self, action, kind):
+        """The typed plan fields of a speak action: required with fast checks, refused without them."""
+        if self.watcher is None:
+            if any(field in action for field in PLAN_FIELDS):
+                raise ItemError('unexpected_field')
+            return {}
+        conditions = action.get('drop_if')
+        if not (isinstance(conditions, list) and 1 <= len(conditions) <= MAX_CONDITIONS):
+            raise ItemError('invalid_drop_if')
+        plan = {'conditions': tuple(_text(c, MAX_CONDITION, 'drop_if') for c in conditions)}
+        when = action.get('deliver_when')
+        if when is not None:
+            wait = when.get('unanswered_for_s', 0) if isinstance(when, dict) else None
+            if (not isinstance(when, dict) or set(when) - {'cue', 'unanswered_for_s'} or type(wait) not in (int, float)
+                    or not 0 <= wait <= MAX_UNANSWERED_SECONDS):
+                raise ItemError('invalid_deliver_when')
+            plan.update(cue=_text(when.get('cue'), MAX_CONDITION, 'deliver_when'), unanswered_for=float(wait))
+        on_yes = action.get('on_yes')
+        if kind == 'offer':
+            if not isinstance(on_yes, dict) or set(on_yes) - {'title', 'brief', 'model', 'ask'}:
+                raise ItemError('invalid_on_yes')
+            if 'model' in on_yes and on_yes['model'] not in WORKER_MODELS:
+                raise ItemError('invalid_model')
+            plan['on_yes'] = {'title': _text(on_yes.get('title'), MAX_TITLE, 'on_yes'),
+                              'brief': _text(on_yes.get('brief'), MAX_BRIEF, 'on_yes', single_line=False),
+                              **({'model': on_yes['model']} if 'model' in on_yes else {}),
+                              **({'ask': _text(on_yes['ask'], MAX_SPEECH, 'on_yes')} if 'ask' in on_yes else {})}
+        elif on_yes is not None:
+            raise ItemError('on_yes_without_offer')
+        return plan
+
+    def _queue(self, item_id, kind, message, upto, **plan):
+        """Hand a checked request to the voice. Without fast checks only one waits at a time; a newer
+        request for the same item replaces the waiting one, unless it is being spoken now."""
+        waiting = self.pending.get(item_id)
+        if waiting is None and self.pending and self.watcher is None:
+            raise ItemError('speech_pending')
+        if waiting is not None:
             withdraw = getattr(self.voice, 'withdraw_speech', None)
             if withdraw is not None and withdraw(waiting.request_id) is False:
                 raise ItemError('speech_in_progress')
-            self.pending_speech = None
+            self._settle(waiting)
             self._set_speech(waiting, 'not_delivered', 'replaced')
         now = self.clock()
-        if self.last_speech_at is not None and now - self.last_speech_at < SPEECH_GAP_SECONDS:
-            remaining = SPEECH_GAP_SECONDS - (now - self.last_speech_at)
-            self._wake_later(remaining, 'Sparkie may speak again now')
+        if self.watcher is None and self.last_speech_at is not None and now - self.last_speech_at < SPEECH_GAP_SECONDS:
+            # (With fast checks a plan is queued at once and waits out the gap at delivery instead.)
+            self._wake_later(SPEECH_GAP_SECONDS - (now - self.last_speech_at), 'Sparkie may speak again now')
             raise ItemError('too_soon')
         self.speech_serial += 1
-        request = SpeechRequest(f's{self.speech_serial}', item_id, message, kind, now + SPEECH_EXPIRY_SECONDS,
-                                check=None, done=None)
+        expiry = HELD_EXPIRY_SECONDS if plan.get('cue') else SPEECH_EXPIRY_SECONDS
+        request = SpeechRequest(f's{self.speech_serial}', item_id, message, kind, now + expiry,
+                                check=None, done=None, **plan)
         request.check = lambda: self._delivery_check(request)
         request.done = lambda status, reason=None: self._speech_done(request, status, reason)
         try:
@@ -871,39 +1121,71 @@ class Dispatcher:
             raise ItemError('voice_unavailable') from exc
         if not accepted:
             raise ItemError('voice_unavailable')
-        self.pending_speech = request
+        self.pending[item_id] = request
+        if self.watcher is not None and not request.reply:
+            request.watch = self.watcher.add(self._plan_watch(request, upto))
         self._set_speech(request, 'queued')
-        self.emit('dispatcher_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind)
+        self.emit('dispatcher_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind,
+                  affects=request.affects, cue=request.cue)
+        return request
 
     def _delivery_check(self, request):
         """The voice asks right before it talks: None to go, 'wait' for not yet, else a reason to drop."""
-        if self.pending_speech is not request:
+        if self.pending.get(request.item_id) is not request:
             return 'withdrawn'
+        if request.dropped:
+            return request.dropped
         if self.closed or self.work_stopped:
             return 'meeting_ending'
         if self.clock() > request.expires_at:
             return 'expired'
-        reason = self._speech_blocker(request.item_id, request.kind, request.message)
+        reason = (self._speech_blocker(request.item_id, request.kind, request.message, request.affects, request.reply)
+                  or (None if request.reply else self._held_back(request.kind)))
         if reason:
             return reason
-        if self._offer_too_soon(request.kind):
-            return 'offer_too_soon'
-        if not self.idle:
-            return 'wait'  # lines the dispatcher has not read yet might change its mind
-        if self.last_speech_at is not None and self.clock() - self.last_speech_at < SPEECH_GAP_SECONDS:
+        if request.reply:
+            pass  # Sparkie's own question right after a yes: nothing to recheck
+        elif request.watch is None or request.watch.failed:
+            if not self.idle:
+                return 'wait'  # lines nobody has judged yet might change the plan
+        elif not self.watcher.current(request.watch):
+            return 'wait'  # the fast check has not read the newest line yet (about 0.1 s)
+        if request.cue and not request.cued:
+            return 'wait'
+        if request.unanswered_for and self._quiet_for() < request.unanswered_for:
+            return 'wait'  # let the room answer first
+        if not request.reply and self.last_speech_at is not None and (
+                self.clock() - self.last_speech_at < SPEECH_GAP_SECONDS):
             return 'wait'
         return None
+
+    def _quiet_for(self):
+        """Seconds since the last line, on the transcript's clock."""
+        if not self.transcript.lines:
+            return float('inf')
+        now_ms = (self.transcript.clock() - self.transcript.started) * 1000
+        return (now_ms - self.transcript.lines[-1]['ms']) / 1000
+
+    def _settle(self, request):
+        """The request leaves the queue: it was spoken, dropped or replaced."""
+        if self.pending.get(request.item_id) is request:
+            del self.pending[request.item_id]
+        if request.watch is not None:
+            self.watcher.drop(request.watch)
 
     def _speech_done(self, request, status, reason=None):
         """The voice's single report on a request: handed_to_voice, or not_delivered with a reason."""
         try:
-            if self.pending_speech is request:
-                self.pending_speech = None
+            self._settle(request)
             if status == 'handed_to_voice':
                 self.last_speech_at = self.clock()
                 if request.kind == 'offer':
                     self.last_offer_at = self.last_speech_at
+                    self.offer_times.append(self.last_speech_at)
+                    self.offered_items.add(request.item_id)
                 self.speech_said.setdefault(request.item_id, set()).add(self._normalized(request.message))
+                if self.watcher is not None:
+                    self._said(request)
             self._set_speech(request, status, reason)
             self.emit('dispatcher_speech_' + ('delivered' if status == 'handed_to_voice' else 'dropped'),
                       request_id=request.request_id, item_id=request.item_id, reason=reason)
@@ -915,9 +1197,209 @@ class Dispatcher:
             except Exception:
                 pass
 
-    def _offer_too_soon(self, kind):
-        return (kind == 'offer' and self.initiative == 'limited' and self.last_offer_at is not None
-                and self.clock() - self.last_offer_at < OFFER_GAP_SECONDS)
+    def _said(self, request):
+        """With fast checks code records what Sparkie said, so an answer can follow at once."""
+        upto = len(self.transcript)
+        if not request.reply:
+            self._record(request.item_id, {'said': request.message, 'offer': request.kind == 'offer'})
+        if request.kind == 'offer' and request.on_yes:
+            self.watcher.add(self._reply_watch(request, upto))
+        elif request.reply:
+            self.watcher.add(self._answer_watch(request, upto))
+
+    def _record(self, item_id, update):
+        result = self.items.apply({'action': 'update', 'id': item_id, **update}, len(self.transcript))
+        if not result.get('ok'):
+            self.emit('fast_record_failed', item_id=item_id, error=result.get('error'))
+        return result.get('ok', False)
+
+    def _held_back(self, kind):
+        """Why the room's limits forbid this kind of speech now, or None. With fast checks the room
+        watch decides when Sparkie holds back; without them, junior backs off after two declined
+        offers in a row. Limited makes one offer every five minutes; junior at most six an hour."""
+        now = self.clock()
+        if self.muted is not None:
+            scope, until = self.muted
+            if now >= until:
+                self.muted = None
+            elif kind == 'offer' or (scope == 'all' and kind in UNPROMPTED):
+                return 'room_said_hold_back'
+        if kind != 'offer':
+            return None
+        if self.initiative == 'limited':
+            if self.last_offer_at is not None and now - self.last_offer_at < OFFER_GAP_SECONDS:
+                return 'offer_too_soon'
+        elif self.initiative == 'junior':
+            if sum(now - at < 3600 for at in self.offer_times) >= OFFERS_PER_HOUR:
+                return 'offer_cap'
+            if self.watcher is None and self._declined_twice():
+                return 'offers_paused'
+        return None
+
+    def _declined_twice(self):
+        """The last two answered offers were declined, the last of them under OFFER_BACKOFF_SECONDS ago."""
+        answered = sorted(((said.get('response_line') or said['line'], said['response'])
+                           for item in self.items.snapshot()['items'] for said in item['said']
+                           if said.get('offer') and said.get('response') in ('accepted', 'declined')),
+                          key=lambda pair: pair[0])
+        if len(answered) < 2 or not answered[-1][1] == answered[-2][1] == 'declined':
+            return False
+        line = answered[-1][0]
+        if not 1 <= line <= len(self.transcript.lines):
+            return False
+        now_ms = (self.transcript.clock() - self.transcript.started) * 1000
+        return now_ms - self.transcript.lines[line - 1]['ms'] < OFFER_BACKOFF_SECONDS * 1000
+
+    # --- Fast checks: the watches (see fast.py) -------------------------------------------------
+
+    def _plan_watch(self, request, upto):
+        """Drop a plan the room made wrong or pointless; release a held one when its cue happens."""
+        item = self.items.get(request.item_id) or {}
+        questions = {'settled': 'someone already said or settled what Sparkie plans to say.'}
+        questions.update({f'drop{i}': c for i, c in enumerate(request.conditions)})
+        if request.cue:
+            questions['cue'] = request.cue
+
+        def act(answers, last):
+            fired = [key for key in answers if key != 'cue' and holds(answers, key)]
+            if fired:
+                request.dropped = 'settled' if fired[0] == 'settled' else 'drop_if: ' + request.conditions[int(fired[0][4:])]
+                self.emit('fast_plan_dropped', request_id=request.request_id, item_id=request.item_id,
+                          reason=request.dropped, line=last)
+                self.watcher.drop(request.watch)
+            elif request.cue and not request.cued and holds(answers, 'cue'):
+                request.cued = True
+                self.emit('fast_plan_cued', request_id=request.request_id, item_id=request.item_id, line=last)
+        return Watch(f'plan:{request.request_id}',
+                     f'Sparkie plans to say this ({request.kind}) about "{item.get("content", "")}": "{request.message}"',
+                     questions, act, checked=upto)
+
+    def _who(self, item_id):
+        """The one person whose answer counts on a need they took on, or None for anyone."""
+        item = self.items.get(item_id) or {}
+        return item.get('owner_name') if item.get('owner') == 'person' else None
+
+    def _answer_line(self, since, last, who):
+        """The latest human line after since and up to last, spoken by who (anyone when None)."""
+        for line in reversed(self.transcript.lines[since:last]):
+            if line['kind'] == 'human' and (who is None or _normalized(line['speaker']) == _normalized(who)):
+                return line
+        return None
+
+    def _reply_watch(self, request, since):
+        """The answer to an offer: a yes from the right person starts its worker at once."""
+        who = self._who(request.item_id)
+        person = who or 'someone in the room'
+        questions = {'yes': f"{person} accepts Sparkie's offer.",
+                     'no': f"{person} turns down Sparkie's offer."}
+
+        def act(answers, last):
+            line = self._answer_line(since, last, who)
+            if line is None or holds(answers, 'yes') == holds(answers, 'no'):
+                return  # no clear answer from the right person yet
+            self.watcher.drop(watch)
+            accepted = holds(answers, 'yes')
+            self._record(request.item_id, {'response': 'accepted' if accepted else 'declined',
+                                           'response_line': line['n']})
+            self.emit('fast_offer_answered', item_id=request.item_id, accepted=accepted, line=line['n'])
+            if not accepted:
+                self.poke(f"{line['speaker']} declined Sparkie's offer on item {request.item_id} (code recorded it)")
+            elif 'ask' in request.on_yes:
+                self._queue(request.item_id, 'question', request.on_yes['ask'], last, reply=True,
+                            on_yes=request.on_yes, conditions=())
+            else:
+                self._start_on_yes(request.item_id, request.on_yes, request.on_yes['brief'])
+        watch = Watch(f'reply:{request.request_id}', f'Sparkie offered: "{request.message}"' + (
+            f' Only {who} can accept it.' if who else ''), questions, act, checked=since)
+        return watch
+
+    def _answer_watch(self, request, since):
+        """After a yes, Sparkie asked the one question the brief depends on; the answer completes the brief."""
+        who = self._who(request.item_id)
+        questions = {'answered': f"{who or 'someone'} answers Sparkie's question."}
+
+        def act(answers, last):
+            line = self._answer_line(since, last, who)
+            if line is None or not holds(answers, 'answered'):
+                return
+            self.watcher.drop(watch)
+            brief = f"{request.on_yes['brief']}\n\nAsked \"{request.message}\", {line['speaker']} answered: \"{line['text']}\""
+            self._start_on_yes(request.item_id, request.on_yes, brief)
+        watch = Watch(f'answer:{request.request_id}', f'Sparkie asked: "{request.message}"', questions, act,
+                      checked=since)
+        return watch
+
+    def _start_on_yes(self, item_id, on_yes, brief):
+        action = {'action': 'spawn_worker', 'item': item_id, 'title': on_yes['title'], 'brief': brief,
+                  **({'model': on_yes['model']} if 'model' in on_yes else {})}
+        result = self._work('spawn_worker', action, len(self.transcript))
+        self.poke(f"the room accepted Sparkie's offer on item {item_id}; code started its worker" if result['ok']
+                  else f"the room accepted Sparkie's offer on item {item_id}, but its worker could not start "
+                       f"({result['error']}); start it yourself if it still makes sense")
+
+    def _task_watch(self, item_id, task_id, title):
+        """Stop a worker the moment the room calls its work off. A "stop" counts only when said to Sparkie,
+        as in the room watch: one question for both took "Ha, stop it" to Lee as a cancel (35/35 split)."""
+        questions = {'not_needed': 'someone says the work Sparkie is doing is no longer needed.',
+                     'to_sparkie': self.ROOM_QUESTIONS['to_sparkie'],
+                     'stop': 'someone tells Sparkie itself to stop the work it is doing.'}
+
+        def act(answers, last):
+            if not (holds(answers, 'not_needed') or holds(answers, 'to_sparkie') and holds(answers, 'stop')):
+                return
+            self._drop_task_watch(task_id)
+            try:
+                self._tasks_call(self.tasks.cancel, task_id)
+            except ItemError as exc:
+                self.emit('fast_cancel_failed', item_id=item_id, task_id=task_id, error=str(exc))
+                return
+            self.emit('dispatcher_work', action='cancel_worker', item_id=item_id, task_id=task_id,
+                      reason='room_called_off', line=last)
+            self.poke(f'the room called off the worker for item {item_id}; code cancelled it; close or update the item')
+        self.task_watches[task_id] = self.watcher.add(Watch(
+            f'task:{task_id}', f'Sparkie is working on "{title}" for the room.', questions, act,
+            checked=len(self.transcript)))
+
+    def _drop_task_watch(self, task_id):
+        watch = self.task_watches.pop(task_id, None)
+        if watch is not None:
+            self.watcher.drop(watch)
+
+    # 'lasting' replaced "turns down only the offer Sparkie just made", which sat near 0.5 when no offer
+    # had been made (Ann's "no more suggestions today"); 50/50 on ten room cases x5, 2026-12-08.
+    ROOM_QUESTIONS = {
+        'to_sparkie': 'someone speaks to Sparkie, or answers something Sparkie said.',
+        'hold_back': 'someone asks Sparkie itself to stop talking or stop offering help, not to pause a topic or a decision.',
+        'lasting': 'someone asks Sparkie to hold back for a while or for the rest of the meeting, not just to decline one offer.',
+        'silent': 'someone asks Sparkie to stay silent entirely, not just to stop offering help.',
+        'new_request': 'someone gives Sparkie an instruction it was not already following.',
+        'invited': 'someone invites Sparkie to speak up or offer help again.'}
+
+    def _room_watch(self):
+        """Sparkie's standing in the room: hold back when asked, and speak up again when invited. Small
+        statements combined here, so the model never has to weigh a whole policy at once."""
+        def holding():
+            if self.muted is not None and self.clock() < self.muted[1]:
+                state = ('Sparkie is currently holding back on offers, as the room asked.' if self.muted[0] == 'offers'
+                         else 'Sparkie is currently staying silent unless asked, as the room asked.')
+            else:
+                state = 'Sparkie is speaking up normally.'
+            offers = [f'"{said["text"]}" ({said["response"]})' for item in self.items.snapshot()['items']
+                      for said in item['said'] if said.get('offer')][-3:]
+            return state + (' Its latest offers: ' + '; '.join(offers) + '.' if offers else '')
+
+        def act(answers, last):
+            if not holds(answers, 'to_sparkie'):
+                return
+            if holds(answers, 'hold_back') and holds(answers, 'new_request') and holds(answers, 'lasting'):
+                scope = 'all' if holds(answers, 'silent') else 'offers'
+                self.muted = (scope, self.clock() + MUTE_SECONDS)
+                self.emit('fast_room_hold_back', scope=scope, line=last)
+                self.poke(f'the room asked Sparkie to hold back ({"all unprompted speech" if scope == "all" else "offers"})')
+            elif holds(answers, 'invited') and self.muted is not None:
+                self.muted = None
+                self.emit('fast_room_invited', line=last)
+        return Watch('room', holding, self.ROOM_QUESTIONS, act, checked=len(self.transcript))
 
     def _set_speech(self, request, status, reason=None):
         record = {'message': request.message, 'kind': request.kind, 'status': status}
@@ -957,6 +1439,9 @@ class Dispatcher:
             fields = {'status': status}
             if status == 'completed':
                 fields['summary'] = str(job.get('result') or '')[:MAX_TASK_SUMMARY]
+                if (self.items.get(item_id) or {}).get('kind') == 'claim':
+                    # Parsed from the whole result: the verdict line is last and the summary is cut short.
+                    fields['verdict'] = parse_verdict(job.get('result'))
                 if job.get('artifact'):
                     fields['artifact'] = {k: job['artifact'].get(k) for k in ('type', 'title', 'source_path')}
                 if job.get('artifact_error'):
@@ -965,6 +1450,8 @@ class Dispatcher:
             elif status == 'failed':
                 fields['error'] = job.get('error_type')
             self._link(item_id, task_id, **fields)
+            if status in FINISHED_TASK and self.watcher is not None:
+                self._drop_task_watch(task_id)
             if current and status in FINISHED_TASK and not self.closed:
                 self.poke(f'the worker for item {item_id} {status}')
         except Exception as exc:
@@ -986,8 +1473,11 @@ class Dispatcher:
                 entry['speech'] = {k: v for k, v in speech.items() if k != 'request_id'}
             if task:
                 entry['task'] = {k: task[k] for k in ('status', 'title', 'access', 'model', 'brief', 'revision',
-                                                      'summary', 'error', 'artifact', 'artifact_error') if k in task}
-            if self.initiative == 'limited' and item['status'] not in CLOSED:
+                                                      'summary', 'error', 'artifact', 'artifact_error', 'verdict')
+                                 if k in task}
+            if self.initiative == 'junior':
+                entry.update({k: item[k] for k in ('kind', 'blocking', 'task_type', 'owner_when') if k in item})
+            if self.initiative in ('limited', 'junior') and item['status'] not in CLOSED:
                 entry['open_for_s'] = round(self._open_for(item))
             visible.append(entry)
         return visible
@@ -1019,6 +1509,9 @@ class Dispatcher:
                 self.draining = False
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        if self.watcher is not None:
+            await self.watcher.close()
+            await self.watcher.model.close()
         if hasattr(self.backend, 'close'):
             await self.backend.close()
 

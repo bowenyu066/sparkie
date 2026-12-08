@@ -344,7 +344,7 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             old_umask = os.umask(0o077)
             try:
                 with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake', 'DEEPGRAM_API_KEY': 'fake', 'SPARKIE_STT': 'deepgram',
-                                             'SPARKIE_DISPATCHER': 'work'}), \
+                                             'SPARKIE_DISPATCHER': 'work', 'SPARKIE_FAST_MODEL': 'off'}), \
                      patch('sparkie.dispatcher_backends.configured_dispatcher_backend', return_value=Backend()), \
                      patch.object(realtime_session, 'configured_task_worker', return_value=DryWorker(0.01)), \
                      patch.object(realtime_session, 'RealtimeLocalAudio', Audio), \

@@ -80,7 +80,7 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
             stream = os.fdopen(read_fd)
             previous = os.umask(0o077)
             try:
-                with patch.dict(os.environ, {'OPENAI_API_KEY':'fake', 'DEEPGRAM_API_KEY':'fake', 'SPARKIE_STT':'deepgram', 'ZOOM_PLATFORM':'macos',
+                with patch.dict(os.environ, {'OPENAI_API_KEY':'fake', 'DEEPGRAM_API_KEY':'fake', 'SPARKIE_STT':'deepgram', 'ZOOM_PLATFORM':'macos', 'SPARKIE_FAST_MODEL':'off',
                                              'SPARKIE_TURN_DETECTION': turn_detection, 'SPARKIE_WEB_PORT': '5178',
                                              'SPARKIE_ZOOM_AUTO_WORKSPACE': '1' if auto_workspace else '0',
                                              'SPARKIE_WORKSPACE_SERVER': workspace_server or '127.0.0.1:1'}), \

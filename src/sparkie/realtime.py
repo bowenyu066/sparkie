@@ -1659,21 +1659,23 @@ class RealtimeAgent:
         return len(self.speech_requests) < before
 
     async def _dispatcher_speech(self):
-        """One step for the oldest dispatcher request: drop it, keep waiting, or speak it now.
-        Results of direct requests go first, and a pending wake decision blocks both (notification_ready)."""
-        if not self.speech_requests:
+        """One step for the dispatcher's requests: drop those that no longer hold, and speak the oldest that
+        is ready now; a plan held for its cue never blocks the ones behind it. Results of direct
+        requests go first, and a pending wake decision blocks both (notification_ready)."""
+        request = None
+        for candidate in list(self.speech_requests):
+            verdict = candidate.check()
+            if verdict == 'wait':
+                continue
+            if verdict:
+                self.speech_requests.remove(candidate)
+                candidate.done('not_delivered', verdict)
+                continue
+            request = candidate
+            break
+        if request is None or not self.notification_ready() or self.pending_announcements():
             return
-        request = self.speech_requests[0]
-        verdict = request.check()
-        if verdict == 'wait':
-            return
-        if verdict:
-            self.speech_requests.pop(0)
-            request.done('not_delivered', verdict)
-            return
-        if not self.notification_ready() or self.pending_announcements():
-            return
-        self.speech_requests.pop(0)
+        self.speech_requests.remove(request)
         try:
             if self.output_policy is not None:
                 self.output_policy.open('dispatcher_speech')

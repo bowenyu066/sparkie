@@ -1,6 +1,7 @@
 """Dispatcher work mode: code starts, revises and cancels workers that the model names by item."""
 import asyncio
 import json
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -671,20 +672,36 @@ class ModeTests(unittest.TestCase):
 
     def test_configured_work_mode(self):
         from sparkie.dispatcher_backends import configured_dispatcher
+        work = {'SPARKIE_DISPATCHER': 'work', 'OPENROUTER_API_KEY': 'test-key'}
         with tempfile.TemporaryDirectory() as directory:
             center = object()
-            dispatcher = configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'}, tasks=center)
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None, work, tasks=center)
             self.assertEqual((dispatcher.mode, dispatcher.tasks, dispatcher.initiative), ('work', center, 'limited'))
+            self.assertEqual(dispatcher.watcher.model.model, 'typesafe/jev-1.14', 'Jev runs the fast checks by default')
             dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
-                                               {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_DISPATCHER_PROACTIVE': '1'},
-                                               tasks=center)
+                                               {**work, 'SPARKIE_DISPATCHER_PROACTIVE': '1'}, tasks=center)
             self.assertEqual(dispatcher.initiative, 'full')
             dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
-                                               {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_DISPATCHER_INITIATIVE': 'quiet'},
-                                               tasks=center)
+                                               {**work, 'SPARKIE_DISPATCHER_INITIATIVE': 'quiet'}, tasks=center)
             self.assertEqual(dispatcher.initiative, 'quiet')
             with self.assertRaises(ValueError):
-                configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'})
+                configured_dispatcher(directory, lambda *a, **k: None, work)
+            # No key is an error that names the choices, never a silent switch to another model.
+            with self.assertRaisesRegex(ValueError, 'No OPENROUTER_API_KEY.*SPARKIE_FAST_MODEL=off'):
+                configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'work'}, tasks=center)
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
+                                               {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_FAST_MODEL': 'off'}, tasks=center)
+            self.assertIsNone(dispatcher.watcher)
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None, {**work, 'SPARKIE_FAST_MODEL': 'luna'},
+                                               tasks=center)
+            self.assertEqual(dispatcher.watcher.model.model, 'openai/gpt-6-luna')
+            background = Path(directory) / 'briefing.md'
+            background.write_text('We teach a Python workshop; the lab VMs run Ubuntu 24.04.')
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
+                                               {**work, 'SPARKIE_DISPATCHER_CONTEXT': str(background)}, tasks=center)
+            self.assertIn('the lab VMs run Ubuntu 24.04.\n>>>', dispatcher.instructions)
+            self.assertNotIn('Background the team shared', configured_dispatcher(
+                directory, lambda *a, **k: None, work, tasks=center).instructions, 'the briefing is optional')
 
 
 
@@ -797,7 +814,7 @@ class SpeakTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.dispatcher._visible_items()[0]['speech'],
                          {'message': SPEAK['message'], 'kind': 'info', 'status': 'not_delivered', 'reason': 'expired'})
         self.assertIn('was not delivered (expired)', self.backend.requests[-1].full_prompt())
-        self.assertIsNone(self.dispatcher.pending_speech)
+        self.assertEqual(self.dispatcher.pending, {})
 
     async def test_settled_questions_and_reworded_speech_are_not_repeated(self):
         await self.ask({**SPEAK, 'kind': 'question', 'message': 'Should I check Hall B?'}, seed=[NOTICED])
@@ -1026,6 +1043,245 @@ class LimitedModeTests(unittest.IsolatedAsyncioTestCase):
         self.now = 400.0
         await self.ask(second, lines=('So?',))
         self.assertEqual(len(self.voice.requests), 2)
+
+
+class AnswerWorker(HeldWorker):
+    """A held worker whose answer the test sets, for example a claim check's verdict line."""
+    answer = 'Hall A seats 200 (facilities page).'
+
+    async def run_with_progress(self, *args, **kwargs):
+        await super().run_with_progress(*args, **kwargs)
+        return self.answer
+
+
+BLOCKER = {**OFFER, 'blocking': True, 'task_type': 'lookup'}
+CLAIM = {'action': 'open', 'kind': 'claim', 'content': 'Hall A seats 200', 'speaker': 'Ann', 'line': 1,
+         'origin': 'noticed'}
+CHECK = {'action': 'spawn_worker', 'item': 'i1', 'title': 'Check Hall A capacity',
+         'brief': 'Ann said Hall A seats 200. Check the venue page.'}
+CONTRADICTED = ('The venue page lists 120 seats.\n'
+                '{"verdict": "contradicted", "source": "https://venue.example/hall-a", "evidence": "Capacity: 120"}')
+FIX = {'action': 'speak', 'item': 'i1', 'kind': 'fact_correction',
+       'message': 'I think Hall A seats 120, not 200; the venue page says 120.'}
+
+
+class JuniorModeTests(unittest.IsolatedAsyncioTestCase):
+    """A fast junior: offers once to do blocking, junior-sized work (even work a person took on for later,
+    where only their yes counts), starts it only after a yes, and corrects a claim only with evidence.
+    These run without fast checks; FastCheckTests covers the same rules with them."""
+    INITIATIVE = 'junior'
+    asyncTearDown, kinds, seed = WorkModeTests.asyncTearDown, WorkModeTests.kinds, WorkModeTests.seed
+    ask, rejected = SpeakTests.ask, SpeakTests.rejected
+    work_errors = QuietModeTests.work_errors
+
+    async def asyncSetUp(self):
+        await WorkModeTests.asyncSetUp(self)
+        self.worker = self.center.worker = AnswerWorker()
+        self.voice = FakeVoice()
+        self.dispatcher.voice = self.voice
+        self.now = 0.0
+        self.dispatcher.transcript.clock = self.dispatcher.clock = lambda: self.now
+
+    async def finish_worker(self):
+        self.worker.release.set()
+        await settle()
+        await self.backend.replies.put(actions())  # the call the finished worker woke changes nothing
+        await settle()
+
+    def deliver_last(self):
+        self.voice.requests[-1].done('handed_to_voice')
+
+    # --- Rule 2: offer junior work that blocks the meeting ---------------------------------------
+
+    async def test_a_need_starts_only_after_a_yes(self):
+        self.dispatcher.human_line('Ann', 'We cannot pick a room until we know how many Hall A seats.')
+        self.seed(BLOCKER)
+        await settle()
+        await self.backend.replies.put(actions(SPAWN))
+        await settle()
+        self.assertEqual(self.work_errors(), ['not_requested'], 'work needs consent; only a doubt does not')
+        self.assertEqual(self.worker.requests, [])
+
+    async def test_needs_that_are_not_blocking_or_not_junior_work_are_left_alone(self):
+        self.dispatcher.human_line('Ann', 'At some point we should rethink the whole workshop format.')
+        self.seed({**BLOCKER, 'blocking': False}, {**BLOCKER, 'task_type': 'other', 'content': 'Rethink the format'})
+        await settle()
+        await self.backend.replies.put(actions(SPAWN, {**SPAWN, 'item': 'i2'},
+                                               {**SPEAK, 'kind': 'offer', 'message': 'Shall I rethink it?', 'item': 'i2'}))
+        await settle()
+        self.assertEqual(self.work_errors(), ['not_requested', 'not_requested'])
+        self.assertEqual(self.rejected(), ['not_junior_work'])
+        self.assertEqual((self.worker.requests, self.voice.requests), ([], []))
+
+    async def test_work_someone_is_doing_now_gets_no_offer_and_no_look_up(self):
+        self.dispatcher.human_line('Bo', 'Let me look up Hall A right now.')
+        self.seed({**BLOCKER, 'owner': 'person', 'owner_name': 'Bo', 'owner_when': 'now'})
+        await settle()
+        await self.backend.replies.put(actions(SPAWN, {**SPEAK, 'kind': 'offer', 'message': 'I can check now.'}))
+        await settle()
+        self.assertEqual(self.work_errors(), ['item_owned_by_person'])
+        self.assertEqual(self.rejected(), ['item_owned_by_person'])
+
+    async def test_work_claimed_for_later_gets_one_offer_and_only_the_owners_yes_counts(self):
+        self.dispatcher.human_line('Ann', 'We need Hall A capacity before we decide.')
+        self.dispatcher.human_line('Bo', "I'll check after this meeting.")
+        claimed = {**BLOCKER, 'owner': 'person', 'owner_name': 'Bo', 'owner_when': 'later'}
+        offer = {**SPEAK, 'kind': 'offer', 'message': 'I can check Hall A now, it takes a minute.'}
+        await self.ask(offer, lines=(), seed=[claimed])
+        self.assertEqual((self.work_errors(), self.rejected()), ([], []))
+        self.deliver_last()
+        self.dispatcher.sparkie_line('I can check Hall A now, it takes a minute.')
+        self.dispatcher.human_line('Ann', 'Sure, go ahead.')  # line 4: not the owner
+        self.seed({'action': 'update', 'id': 'i1', 'said': offer['message'], 'offer': True, 'response': 'accepted',
+                   'response_line': 4})
+        self.now = 30.0
+        await self.ask(SPAWN, {**offer, 'message': 'Want me to check it now?'}, lines=('Okay.',))
+        self.assertEqual((self.work_errors(), self.rejected()), (['not_requested'], ['already_offered']), 'Ann is not Bo')
+        self.assertEqual(self.dispatcher._access(self.items.get('i1')), 'research')
+        self.dispatcher.human_line('Bo', 'Yes please, go ahead.')  # line 6: the owner
+        self.seed({'action': 'update', 'id': 'i1', 'response': 'accepted', 'response_line': 6})
+        await self.ask(SPAWN, lines=())
+        self.assertEqual(self.worker.access, ['full'])
+        self.assertEqual(self.items.get('i1')['owner'], 'person', 'the need stays theirs')
+        await self.finish_worker()
+        await self.ask({**SPEAK, 'kind': 'result', 'message': 'Hall A seats 200.'}, lines=('Any news?',))
+        self.assertEqual(self.voice.requests[-1].kind, 'result')
+
+    async def test_a_silent_claim_check_is_never_told_as_a_result(self):
+        await self.start_check('{"verdict": "supported", "source": "https://venue.example/hall-a"}')
+        await self.ask({**SPEAK, 'kind': 'result', 'message': 'Hall A does seat 200.'}, lines=('Hmm.',))
+        self.assertEqual(self.rejected(), ['not_accepted'])
+
+    async def test_plan_fields_need_fast_checks(self):
+        self.dispatcher.human_line('Ann', 'We cannot pick a room until we know how many Hall A seats.')
+        self.seed(BLOCKER)
+        await settle()
+        await self.backend.replies.put(actions({**SPEAK, 'kind': 'offer', 'message': 'I can check now.',
+                                                'drop_if': ['Bo already knows']}))
+        await settle()
+        self.assertEqual(self.rejected(), ['unexpected_field'])
+
+    async def test_two_declined_offers_in_a_row_pause_offers(self):
+        self.dispatcher.human_line('Ann', 'We need the Hall A capacity and the catering price.')
+        self.seed(BLOCKER, {**BLOCKER, 'content': 'Catering price'}, {**BLOCKER, 'content': 'Parking rules'})
+        for item in ('i1', 'i2'):
+            self.dispatcher.human_line('Ann', 'No thanks.')
+            self.seed({'action': 'update', 'id': item, 'said': 'I can check that now.', 'offer': True,
+                       'response': 'declined', 'response_line': len(self.dispatcher.transcript)})
+        offer = {**SPEAK, 'item': 'i3', 'kind': 'offer', 'message': 'I can look up the parking rules now.'}
+        await self.ask(offer, lines=('Anyway.',))
+        self.assertEqual(self.rejected(), ['offers_paused'])
+        self.now = 601.0
+        await self.ask(offer, lines=('So, parking?',))
+        self.assertEqual(len(self.voice.requests), 1)
+
+    # --- Rule 3: check doubtful claims silently, correct only with evidence -------------------------
+
+    async def start_check(self, answer=CONTRADICTED):
+        self.worker.answer = answer
+        self.dispatcher.human_line('Ann', 'Hall A seats 200, so we are fine.')
+        self.seed(CLAIM)
+        await settle()
+        await self.backend.replies.put(actions(CHECK))
+        await settle()
+        await self.finish_worker()
+
+    async def test_a_claim_is_checked_silently_with_a_verdict_code_asks_for(self):
+        await self.start_check()
+        self.assertTrue(self.worker.requests[0].startswith(CHECK['brief']))
+        self.assertIn('"verdict": "contradicted" | "supported" | "unclear"', self.worker.requests[0])
+        self.assertEqual(self.worker.access, ['research'])
+        task = json.loads(self.backend.requests[-1].items)[0]['task']
+        self.assertEqual(task['verdict'], {'verdict': 'contradicted', 'source': 'https://venue.example/hall-a',
+                                           'evidence': 'Capacity: 120'})
+
+    async def test_a_verdict_in_a_code_fence_counts(self):
+        # Seen from a real Claude worker in the junior replay of 2026-12-08.
+        await self.start_check('Sources: devguide.\n\n```json\n' + CONTRADICTED.splitlines()[-1] + '\n```')
+        self.assertEqual(json.loads(self.backend.requests[-1].items)[0]['task']['verdict']['verdict'], 'contradicted')
+
+    async def test_a_correction_needs_a_sourced_contradiction(self):
+        await self.start_check('{"verdict": "supported", "source": "https://venue.example/hall-a"}')
+        await self.ask(FIX, lines=('Great.',))
+        self.assertEqual(self.rejected(), ['no_evidence'])
+        self.assertEqual(self.voice.requests, [])
+
+    async def test_a_verdict_without_a_source_is_not_evidence(self):
+        await self.start_check('{"verdict": "contradicted"}')
+        await self.ask(FIX, lines=('Great.',))
+        self.assertEqual(self.rejected(), ['no_evidence'])
+
+    async def test_a_contradicted_claim_is_corrected_once(self):
+        await self.start_check()
+        self.now = 10.0
+        await self.ask(FIX, lines=('Great.',))
+        self.assertEqual(self.rejected(), [])
+        self.assertIsNone(self.voice.requests[0].check())
+        self.deliver_last()
+        self.now = 40.0
+        await self.ask({**FIX, 'message': 'Again, Hall A seats only 120.'}, lines=('Okay.',))
+        self.assertEqual(self.rejected(), ['already_corrected'])
+
+    async def test_a_late_correction_must_name_the_decision_it_changes(self):
+        await self.start_check()
+        self.dispatcher.human_line('Bo', 'Then we book Hall A for 150 people.')
+        self.seed({**BLOCKER, 'content': 'Book a hall for 150 people', 'line': 2, 'blocking': False})
+        self.now = 45.0
+        await self.ask(FIX, lines=('Next topic: lunch.',))
+        await self.ask({**FIX, 'affects': 'i9'}, lines=('Sandwiches?',))
+        self.assertEqual(self.rejected(), ['moved_on', 'unknown_affects'])
+        await self.ask({**FIX, 'affects': 'i2', 'message': 'Quick note on Hall A from earlier: it seats 120.'},
+                       lines=('Sure.',))
+        self.assertEqual(len(self.voice.requests), 1)
+        self.assertEqual(self.voice.requests[0].affects, 'i2')
+        self.seed({'action': 'close', 'id': 'i2', 'status': 'dropped', 'note': 'No longer booking.'})
+        self.assertEqual(self.voice.requests[0].check(), 'moved_on', 'checked again right before speaking')
+
+    async def test_a_claim_settled_meanwhile_is_not_corrected(self):
+        await self.start_check()
+        self.seed({'action': 'close', 'id': 'i1', 'status': 'done', 'note': 'Bo corrected it: 120 seats.'})
+        await self.ask(FIX, lines=('Right, 120.',))
+        self.assertEqual(self.rejected(), ['item_done'])
+
+    def test_junior_instructions_and_configuration(self):
+        from sparkie.dispatcher_backends import configured_dispatcher
+        junior = instructions_for('work', 'junior')
+        self.assertIn('"kind": "result" | "correction" | "offer" | "fact_correction"', junior)
+        for placeholder in ('{start_rule}', '{speak_rule}', '{speech_kinds}', '{work_actions}'):
+            self.assertNotIn(placeholder, junior)
+        self.assertIn('(except an offer, or a result they accepted, for one they took on for later)', junior)
+        self.assertNotIn('fact_correction', instructions_for('work', 'limited'))
+        with tempfile.TemporaryDirectory() as directory:
+            dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
+                                               {'SPARKIE_DISPATCHER': 'work', 'SPARKIE_DISPATCHER_INITIATIVE': 'junior',
+                                                'SPARKIE_FAST_MODEL': 'off'}, tasks=object())
+            self.assertEqual(dispatcher.initiative, 'junior')
+
+
+class JuniorItemFieldTests(unittest.TestCase):
+    def setUp(self):
+        self.items = ItemList()
+
+    def test_fields_are_validated(self):
+        base = {'action': 'open', 'content': 'Hall A capacity', 'speaker': 'Ann', 'line': 1, 'origin': 'noticed'}
+        bad = [({**base, 'kind': 'rumor'}, 'invalid_kind'),
+               ({**base, 'kind': 'claim', 'owner': 'person', 'owner_name': 'Bo'}, 'invalid_claim'),
+               ({**base, 'kind': 'claim', 'blocking': True}, 'need_field_on_claim'),
+               ({**base, 'blocking': 'yes'}, 'invalid_blocking'),
+               ({**base, 'task_type': 'research'}, 'invalid_task_type'),
+               ({**base, 'owner_when': 'later'}, 'owner_when_without_person')]
+        for action, error in bad:
+            self.assertEqual(self.items.apply(action, 1), {'ok': False, 'error': error})
+        self.assertTrue(self.items.apply({**base, 'blocking': True, 'task_type': 'lookup', 'owner': 'person',
+                                          'owner_name': 'Bo', 'owner_when': 'later'}, 1)['ok'])
+        self.assertEqual(self.items.apply({'action': 'update', 'id': 'i1', 'response_line': 1}, 1)['error'],
+                         'response_line_without_response')
+        self.assertTrue(self.items.apply({'action': 'update', 'id': 'i1', 'owner': 'nobody'}, 1)['ok'])
+        self.assertIsNone(self.items.get('i1')['owner_when'], 'a new owner says again when')
+
+    def test_items_without_junior_fields_are_unchanged(self):
+        self.items.apply({'action': 'open', 'content': 'x', 'speaker': 'Ann', 'line': 1, 'origin': 'noticed'}, 1)
+        self.assertFalse({'kind', 'blocking', 'task_type', 'owner_when'} & set(self.items.get('i1')))
 
 
 if __name__ == '__main__':

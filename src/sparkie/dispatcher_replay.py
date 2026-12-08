@@ -19,18 +19,26 @@ After the last line, a work replay waits up to --task-wait seconds for workers t
 dispatcher can read their results. Only the voice starts work for direct requests, and a replay
 has no live voice, so a scripted Sparkie line may carry "handoff": {"request", "title"} to stand
 in for the voice's delegate_task call at that moment.
+
+A scripted line with "after_sparkie": {"match": "<words>", optional "kind": "<speech kind>", optional
+"delay": seconds} is not on the timeline: it is said once, delay seconds after Sparkie says something
+of that kind containing those words (case ignored), so a script can answer an offer or a question.
+
+Work mode runs the fast checks on --fast-model (jev by default, as live), or without them with off.
 """
 import argparse
 import asyncio
 import json
 import math
+import os
 from pathlib import Path
 import time
 
 from dotenv import load_dotenv
 
 from .dispatcher import Dispatcher, MeetingTranscript
-from .dispatcher_backends import configured_dispatcher_backend
+from .dispatcher_backends import configured_dispatcher_backend, read_briefing
+from .fast import configured_fast_model
 from .items import ItemList
 from .task_center import TaskCenter, TranscriptLedger
 
@@ -68,15 +76,18 @@ class DryVoice:
     async def run(self, last_line_at, wall, say):
         while True:
             await asyncio.sleep(0.1)
-            if not self.requests:
-                continue
-            request = self.requests[0]
-            verdict = request.check()
-            if verdict == 'wait':
-                continue
-            self.requests.pop(0)
-            if verdict:
-                request.done('not_delivered', verdict)
+            request = None
+            for candidate in list(self.requests):  # a plan held for its cue never blocks the ones behind it
+                verdict = candidate.check()
+                if verdict == 'wait':
+                    continue
+                self.requests.remove(candidate)
+                if verdict:
+                    candidate.done('not_delivered', verdict)
+                    continue
+                request = candidate
+                break
+            if request is None:
                 continue
             if wall() - last_line_at() < self.quiet_seconds:
                 self.requests.insert(0, request)
@@ -86,7 +97,7 @@ class DryVoice:
                 request.done('handed_to_voice')
                 await asyncio.sleep(self.speak_seconds)  # roughly how long the voice takes to start and talk
                 self.spoken.append(request.message)
-                say(request.message)
+                say(request)
             finally:
                 self.talking = False
 
@@ -101,6 +112,8 @@ def load_meeting(path):
         if not raw.strip():
             continue
         record = json.loads(raw)
+        if 'after_sparkie' in record:
+            continue  # a reaction, see load_reactions
         if 'at' in record:
             speaker = str(record['speaker'])
             kind = 'sparkie' if speaker.lower() == 'sparkie' else 'human'
@@ -119,6 +132,21 @@ def load_meeting(path):
     return lines
 
 
+def load_reactions(path):
+    """Scripted answers to Sparkie: [(match, kind or None, delay, speaker, text)]."""
+    path = Path(path)
+    if path.is_dir():
+        return []
+    reactions = []
+    for raw in path.read_text().splitlines():
+        record = json.loads(raw) if raw.strip() else {}
+        trigger = record.get('after_sparkie')
+        if trigger is not None:
+            reactions.append((str(trigger['match']).lower(), trigger.get('kind'), float(trigger.get('delay', 2.0)),
+                              str(record['speaker']), record['text']))
+    return reactions
+
+
 def percentile(values, share):
     if not values:
         return None
@@ -127,7 +155,8 @@ def percentile(values, share):
 
 
 async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=time.monotonic, sleep=asyncio.sleep,
-                 mode='shadow', worker=None, task_wait=300.0):
+                 mode='shadow', worker=None, task_wait=300.0, initiative='limited', fast=None, briefing=None,
+                 reactions=()):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     events = []
@@ -155,7 +184,8 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
     # Stamps come from the script itself, not from when a line happened to be delivered.
     meeting_time = [0.0]
     transcript = MeetingTranscript(clock=lambda: meeting_time[0])
-    dispatcher = Dispatcher(backend, items, transcript, emit, mode=mode, tasks=center)
+    dispatcher = Dispatcher(backend, items, transcript, emit, mode=mode, tasks=center, initiative=initiative,
+                            fast=fast, briefing=briefing)
     dispatcher.start()
     voice = voice_task = None
     last_line = [wall()]
@@ -163,9 +193,23 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
         voice = DryVoice()
         dispatcher.voice = voice
 
-        def say(text):
+        unused = list(reactions)
+
+        def say(request):
             last_line[0] = wall()
-            dispatcher.sparkie_line(text, source_id=f'voice:{len(voice.spoken)}')
+            dispatcher.sparkie_line(request.message, source_id=f'voice:{len(voice.spoken)}')
+            for reaction in list(unused):
+                match, kind, delay, speaker, text = reaction
+                if match in request.message.lower() and kind in (None, request.kind):
+                    unused.remove(reaction)
+                    asyncio.get_running_loop().call_later(delay / speed, react, speaker, text)
+
+        def react(speaker, text):
+            meeting_time[0] = max(meeting_time[0], (wall() - started) * speed)
+            last_line[0] = wall()
+            number = dispatcher.human_line(speaker, text, source_id=f'reaction:{text}')
+            if number is not None:
+                arrivals[number] = wall() - started
 
         voice_task = asyncio.create_task(voice.run(lambda: last_line[0], wall, say))
     try:
@@ -192,7 +236,7 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
         if center is not None:
             # Let the dispatcher catch up and running workers finish, so it can read their results.
             deadline = wall() + task_wait
-            while wall() < deadline and (not dispatcher.idle or dispatcher.pending_speech is not None
+            while wall() < deadline and (not dispatcher.idle or any(not r.cue or r.cued for r in dispatcher.pending.values())
                                          or voice.talking or any(
                     j['status'] in ('queued', 'running') for j in center.jobs.values())):
                 await asyncio.sleep(0.05)
@@ -244,6 +288,17 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
                              'spoken': len(voice.spoken), 'not_delivered': dropped,
                              'refused': [f['error'] for _, kind, f in events if kind == 'dispatcher_action_rejected'
                                          and f.get('action') == 'speak']}
+    checks = [f for _, kind, f in events if kind == 'fast_check']
+    if checks or fast is not None:
+        timings = [f['latency_ms'] / 1000 for f in checks]
+        summary['fast'] = {
+            'model': getattr(fast, 'model', None), 'checks': len(checks),
+            'failed': [f['error'] for _, kind, f in events if kind == 'fast_check_failed'],
+            'latency_s': {'p50': percentile(timings, .5), 'p90': percentile(timings, .9), 'max': max(timings, default=None)},
+            'plans_dropped': [f['reason'] for _, kind, f in events if kind == 'fast_plan_dropped'],
+            'plans_cued': sum(kind == 'fast_plan_cued' for _, kind, _ in events),
+            'offers_answered': [f['accepted'] for _, kind, f in events if kind == 'fast_offer_answered'],
+            'hold_backs': [f['scope'] for _, kind, f in events if kind == 'fast_room_hold_back']}
     summary['mode'] = mode
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
     (out / 'transcript.txt').write_text(transcript.render() + '\n')
@@ -262,6 +317,11 @@ def main(argv=None):
                         help='work mode only; claude runs real full-permission workers')
     parser.add_argument('--dry-seconds', type=float, default=20.0)
     parser.add_argument('--task-wait', type=float, default=300.0)
+    parser.add_argument('--initiative', choices=['quiet', 'limited', 'full', 'junior'], default='limited',
+                        help='work mode only; how much the dispatcher does unasked')
+    parser.add_argument('--fast-model', choices=['jev', 'luna', 'off'],
+                        help='work mode only; the fast checks (default: SPARKIE_FAST_MODEL, else jev)')
+    parser.add_argument('--context', type=Path, help='optional pre-meeting background for the dispatcher')
     args = parser.parse_args(argv)
     if args.speed <= 0:
         parser.error('--speed must be positive')
@@ -272,11 +332,18 @@ def main(argv=None):
             worker = configured_task_worker()
         else:
             worker = DryWorker(args.dry_seconds / args.speed)
+    fast = None
+    if args.mode == 'work':
+        env = dict(os.environ)
+        if args.fast_model:
+            env['SPARKIE_FAST_MODEL'] = args.fast_model
+        fast = configured_fast_model(env)
     lines = load_meeting(args.meeting)
     out = args.out / (time.strftime('%Y%m%dT%H%M%S') + '-' + args.meeting.stem)
     summary = asyncio.run(replay(lines, configured_dispatcher_backend(), out, speed=args.speed,
                                  drain_seconds=args.drain_seconds, mode=args.mode, worker=worker,
-                                 task_wait=args.task_wait))
+                                 task_wait=args.task_wait, initiative=args.initiative, fast=fast,
+                                 briefing=read_briefing(args.context), reactions=load_reactions(args.meeting)))
     print(json.dumps({'out': str(out), **summary}, indent=2))
     return 0
 

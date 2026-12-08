@@ -17,3 +17,15 @@ worker at that moment, as `delegate_task` would in a live meeting. Run one throu
 - a need settled within a few lines: the start time (2:13 to 2:20);
 - needs the group drops: the paid keynote, the photo release form;
 - an offer by Sparkie that is declined (6:31), and small talk that should open nothing.
+
+`junior_scenes.jsonl` (about 5 minutes, four people) tests the junior initiative. The expected behavior for each
+moment is in `junior_scenes.labels.json`, written before the first run. It contains a blocker nobody claimed, a
+blocker claimed for later, work someone does right now, a wrong claim a decision rests on, a wrong claim nobody
+needs, a correct claim, a wrong claim a person corrects at once, a rhetorical question, and creative or
+non-blocking to-dos, banter that is not meant for Sparkie, and a request to hold back. Lines with
+`"after_sparkie": {"match", "kind", "delay"}` are reactions: a scripted person says them `delay` seconds
+after Sparkie speaks a request of that kind whose text contains `match`, so offers can be answered. Run it
+with real workers (they search the web) and Jev fast checks (`--fast-model jev|luna|off`, `--context` for
+a briefing) through
+
+    uv run python -m sparkie.dispatcher_replay eval/meetings/junior_scenes.jsonl --mode work --initiative junior --worker claude --speed 1 --task-wait 300 --drain-seconds 60

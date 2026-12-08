@@ -138,8 +138,15 @@ async def run(args):
         from .zoom_output import ZoomOutputPolicy
         # EventOutput is initialized below before any asynchronous session work.
         output_policy = ZoomOutputPolicy(audio, lambda *a, **k: None)
-        router_mode = os.getenv('SPARKIE_WAKE_ROUTER') or 'rules'
-        if router_mode == 'openrouter':
+        # Default: the fast model (SPARKIE_FAST_MODEL, Jev unless chosen otherwise), or the local rules when
+        # it is off. A missing key is an error, never a silent switch to another model.
+        router_mode = os.getenv('SPARKIE_WAKE_ROUTER') or (
+            'rules' if (os.getenv('SPARKIE_FAST_MODEL') or '').strip().lower() == 'off' else 'fast')
+        if router_mode == 'fast':
+            from .fast import configured_fast_model
+            from .wake_router import FastWakeRouter
+            wake_router = FastWakeRouter(configured_fast_model())
+        elif router_mode == 'openrouter':
             from .wake_router import OpenRouterWakeRouter
             wake_router = OpenRouterWakeRouter(os.getenv('OPENROUTER_API_KEY'),
                                                model=os.getenv('SPARKIE_WAKE_MODEL') or 'openai/gpt-6-luna')
@@ -147,7 +154,7 @@ async def run(args):
             from .wake_router import DevinWakeRouter
             wake_router = DevinWakeRouter(model=os.getenv('SPARKIE_WAKE_MODEL') or 'gemini-3-5-flash-minimal')
         elif router_mode != 'rules':
-            raise ValueError('SPARKIE_WAKE_ROUTER must be rules, openrouter or devin')
+            raise ValueError('SPARKIE_WAKE_ROUTER must be fast, rules, openrouter or devin')
     # SPARKIE_DISPATCHER=shadow runs the background dispatcher beside the current agent and only
     # keeps the item list (items.json); work also lets it start workers. The meeting hears no difference,
     # and a bad shadow setting turns the dispatcher off instead of stopping the meeting.
