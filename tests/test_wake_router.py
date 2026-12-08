@@ -888,7 +888,10 @@ class SemanticWakeTests(unittest.IsolatedAsyncioTestCase):
         await final('b', 'zoom:10', 'What time is the handoff?', 13_000)  # STT split one utterance
         await final('c', 'zoom:20', 'At four.', 15_000)                   # another speaker
         await final('d', 'zoom:20', 'Anyway, lunch.', 30_000)             # long after
-        self.assertEqual([i['context'][-1]['same_turn'] for i in self.router.inputs[1:]], [True, False, False])
+        await final('e', 'zoom:20', 'You should let Sparkie track all this.', 32_000)
+        await final('f', 'zoom:20', 'Sparkie, what was the insurance figure?', 34_000)  # a finished line before
+        self.assertEqual([i['context'][-1]['same_turn'] for i in self.router.inputs[1:]],
+                         [True, False, False, True, False])
 
     async def accept_at(self, ident, text, spoken_at, speaker='zoom:10'):
         await self.agent.human_transcript(dict(text=text, event_id=ident, meeting_id='m', is_final=True,
@@ -897,7 +900,7 @@ class SemanticWakeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle(future, 'accept')
 
     async def test_the_rest_of_a_split_request_is_covered_by_the_reply_already_asked_for(self):
-        await self.accept_at('a', 'Do the math for us.', 10_000)  # answered at once: nobody is talking
+        await self.accept_at('a', 'Do the math for us...', 10_000)  # answered at once: nobody is talking
         await self.accept_at('b', "What's the total, Sparkie?", 12_000)  # its final words came after the request
         self.assertEqual(self.creates(), 1)
         self.assertIn('covered_by_reply', [v.get('reason') for k, v in self.events if k == 'zoom_addressed_turns_dropped'])
