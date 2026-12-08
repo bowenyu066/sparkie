@@ -329,44 +329,51 @@ macOS Zoom Realtime starts or reuses the local workspace backend and frontend be
 
 The total join budget defaults to 600 seconds, configurable through SPARKIE_ZOOM_JOIN_TIMEOUT_SECONDS as a positive finite number. It covers SDK startup, host/admission waiting and audio readiness. Bridge reads retain the join budget until join completes, even after early audio-ready packets; the normal 10-second read timeout applies afterwards. Meeting duration starts at audio readiness. The native 60-second authentication callback deadline remains separate and cannot expire after successful authentication.
 
-## Background dispatcher (shadow and work modes)
+## Background scout (shadow and work modes)
 
-`SPARKIE_DISPATCHER=shadow` runs the background dispatcher beside the current agent. It reads every
+The scout was called the dispatcher until 8 December 2026. The name changed because a direct request
+does not wait on it: when Sparkie's voice hands work off, `Scout.handoff` submits it to the task center
+at once, with no model call in between, and then enters it on the item list (or holds that entry until
+the request's transcript line arrives). The scout's model follows the meeting, keeps that list,
+notices needs nobody took on, and offers or starts work for those. Settings and events were renamed
+with it; an old `SPARKIE_DISPATCHER*` setting is still read when its `SPARKIE_SCOUT*` name is not set.
+
+`SPARKIE_SCOUT=shadow` runs the background scout beside the current agent. It reads every
 final human transcript line (with the speaker name) and every `assistant_transcript`, numbered in
 arrival order, and keeps an item list of needs Sparkie may act on in `items.json` in the session
 directory. In shadow mode it can only open, update and close items; any request to start work or
-to speak is refused and logged as `dispatcher_action_refused`, so the meeting hears no difference.
+to speak is refused and logged as `scout_action_refused`, so the meeting hears no difference.
 
 - The model proposes actions as JSON; `ItemList` validates each one, assigns item ids (`i1`, `i2`, ...)
   and persists it. A rejected action is logged as `item_action_rejected` with a fixed reason code.
 - Calls are never cancelled for new lines. Lines that arrive during a call are read together on the
   next call. A failed call or an unsaved action leaves the read cursor where it was.
-- Backends reuse a CLI login and give the model no tools. `SPARKIE_DISPATCHER_BACKEND` is `codex`
+- Backends reuse a CLI login and give the model no tools. `SPARKIE_SCOUT_BACKEND` is `codex`
   (default: one persistent `codex app-server` thread, read-only and with every tool, MCP server and
   web search off, that receives only unseen lines; GPT 6.2 Sol at medium effort, like the workers),
   `codex-exec` (one stateless `codex exec` per call) or `claude` (one persistent `claude -p`
-  stream-json session). `SPARKIE_DISPATCHER_MODEL`, `_EFFORT` and `_TIMEOUT` (seconds, default 90)
+  stream-json session). `SPARKIE_SCOUT_MODEL`, `_EFFORT` and `_TIMEOUT` (seconds, default 90)
   are optional. A Codex login or usage-limit failure is logged as `backend_login_expired` or
   `backend_usage_limit`. Exported API keys are removed from the child
   environment.
-- On shutdown the dispatcher may read the last lines for up to `SPARKIE_DISPATCHER_DRAIN_SECONDS`
+- On shutdown the scout may read the last lines for up to `SPARKIE_SCOUT_DRAIN_SECONDS`
   (default 5), but only inside a seven-second shutdown budget. Its summary is written to `run.json`.
-- A bad setting turns the dispatcher off (`dispatcher_config_failed`) instead of stopping the meeting.
-  Dispatcher and item events go to `events.jsonl` only, never to the stdout event pipe.
-- `python -m sparkie.dispatcher_replay <events.jsonl | session dir | script.jsonl> --speed N`
+- A bad setting turns the scout off (`scout_config_failed`) instead of stopping the meeting.
+  Scout and item events go to `events.jsonl` only, never to the stdout event pipe.
+- `python -m sparkie.scout_replay <events.jsonl | session dir | script.jsonl> --speed N`
   replays a meeting offline and reports call latency and read lag (see `eval/meetings/README.md`).
 
 ### Work mode
 
-`SPARKIE_DISPATCHER=work` also lets the dispatcher run background workers through the task center
+`SPARKIE_SCOUT=work` also lets the scout run background workers through the task center
 and ask Sparkie's voice to speak. The model names items, never task ids; code starts, revises and
 cancels the workers and links each one to its item.
 
 - **One owner per request.** A request addressed to Sparkie is started only by the voice: in work
   mode `delegate_task` and `update_task` go through `VoiceTasks`, which starts the worker and opens an
-  `asked` item owned by Sparkie for it. The dispatcher may revise or cancel that worker but never
+  `asked` item owned by Sparkie for it. The scout may revise or cancel that worker but never
   starts one for an `asked` item (`voice_owns_requests`). It starts workers only for noticed items.
-- **Access in the runtime, not the brief.** A dispatcher worker gets full access only when the room's
+- **Access in the runtime, not the brief.** A scout worker gets full access only when the room's
   latest answer to an offer from Sparkie (`said` with `"offer": true`) is accepted; otherwise it gets
   research access: the CLI runs in `dontAsk` mode with `Read,Glob,Grep,WebSearch,WebFetch,Write,Edit`,
   no shell and no MCP; it may read anywhere but write only inside its own task folder
@@ -376,20 +383,20 @@ cancels the workers and links each one to its item.
   call, and they apply at once; lines that arrived meanwhile are read by the next call, which can
   revise or cancel the worker. A revision, cancel or drop is refused if the brief changed since
   (`stale_revision`).
-- **Results.** Dispatcher-started results are not announced automatically; the dispatcher decides
+- **Results.** Scout-started results are not announced automatically; the scout decides
   whether to say them (below). Voice-started results are announced as before. Every finished worker
-  wakes the dispatcher, which sees the result under the item's `task`. Dropping an item stops its worker.
+  wakes the scout, which sees the result under the item's `task`. Dropping an item stops its worker.
 - **Speaking.** `{"action": "speak", "item", "kind": result|offer|question|info, "message"}` asks the
   voice to say something unprompted. Code checks requests when queued and before delivery. When the
   model asks: no line arrived during the call (`not_caught_up`), the item is not dropped, not owned by a person, not a direct
   request (the voice reports those), not a declined offer again, not words already said, only one
   request waiting (`speech_pending`; a newer one for the same item replaces it), and at least
   20 s since the last unprompted speech (`too_soon`). Right before the voice talks: the same item
-  checks, the dispatcher has read every line and is not mid-call (else it waits), and the request is
+  checks, the scout has read every line and is not mid-call (else it waits), and the request is
   under 60 s old. The voice then speaks only when no wake decision is pending, nobody is talking,
   0.75 s of quiet has passed, it is not muted, and no direct-request result is waiting. It words the
   message itself and may stay silent if the moment has passed. The item shows the outcome under
-  `speech`; an undelivered request wakes the dispatcher. A worker result stays tied to the worker
+  `speech`; an undelivered request wakes the scout. A worker result stays tied to the worker
   that produced it. If a new worker takes over the item, the earlier announcement is discarded with
   `worker_result_superseded`.
 - **Shutdown.** Worker actions stop as soon as the meeting ends, before the task center closes.
@@ -397,14 +404,14 @@ cancels the workers and links each one to its item.
   `--mode work` uses dry workers by default (`--worker claude` runs real ones) and a stand-in voice that
   says a speak request word for word after 0.75 s of quiet.
 
-A dispatcher announcement is checked again before its first playable PCM enters the playback queue,
-including after the preamble hold. If the item is now ineligible or the dispatcher needs to catch up,
-the audio is discarded and the dispatcher receives a delivery outcome.
+A scout announcement is checked again before its first playable PCM enters the playback queue,
+including after the preamble hold. If the item is now ineligible or the scout needs to catch up,
+the audio is discarded and the scout receives a delivery outcome.
 
 An explicit final Zoom turn such as “drop the Hall A check” or “switch from Hall A to Hall B” can
 invalidate the active revision of a uniquely identified task. TaskCenter checks revision and
 cancellation state before publishing a completion or artifact, including after materialization.
-This local check handles explicit English scope changes. The dispatcher continues to handle contextual changes.
+This local check handles explicit English scope changes. The scout continues to handle contextual changes.
 
 ### Speech to text
 

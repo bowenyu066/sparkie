@@ -1,6 +1,6 @@
 import unittest
 
-from sparkie import dispatcher, names, realtime, wake_router
+from sparkie import scout, names, realtime, wake_router
 
 
 class AliasTests(unittest.TestCase):
@@ -21,15 +21,15 @@ class AliasTests(unittest.TestCase):
         self.assertIn('people call Sparkie "AI Assistant"', text)
         self.assertTrue(text.endswith('Conversation JSON: '))
 
-    def test_the_voice_and_the_dispatcher_learn_the_alias(self):
+    def test_the_voice_and_the_scout_learn_the_alias(self):
         import os
         from unittest import mock
         with mock.patch.dict(os.environ, {'SPARKIE_ALIASES': 'Aria'}):
             voice = realtime.session_config('m', meeting_mode=True)['session']['instructions']
             self.assertIn('people call Sparkie "Aria"', voice)
-            self.assertIn('people call Sparkie "Aria"', dispatcher.instructions_for('work'))
+            self.assertIn('people call Sparkie "Aria"', scout.instructions_for('work'))
         with mock.patch.dict(os.environ, {'SPARKIE_ALIASES': ''}):
-            self.assertNotIn('people call Sparkie', dispatcher.instructions_for('work'))
+            self.assertNotIn('people call Sparkie', scout.instructions_for('work'))
 
 
 if __name__ == '__main__':

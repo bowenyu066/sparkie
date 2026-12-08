@@ -1,7 +1,7 @@
-"""The dispatcher's item list: open needs Sparkie may act on, changed only through validated actions.
+"""The scout's item list: open needs Sparkie may act on, changed only through validated actions.
 
 The list is not meeting minutes. Each item is something Sparkie could help with or was asked
-to do. The dispatcher model proposes open/update/close actions; this module decides whether
+to do. The scout model proposes open/update/close actions; this module decides whether
 each action is valid, assigns identifiers, and persists the result. Code that later checks
 the list before speaking reads it from here, so the list never holds model-invented IDs.
 """

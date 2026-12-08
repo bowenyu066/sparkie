@@ -7,7 +7,7 @@ The same converter serves a recorded session (scripts/dashboard_fixture.py) and 
   ["line", ms, speaker, text]            a finalized human line
   ["think", ms]                          the wake check decided Sparkie is addressed
   ["say", ms, text, to]                  Sparkie spoke; to = who it answered, or "" when unprompted
-  ["item", ms, item]                     an item on the dispatcher's list changed
+  ["item", ms, item]                     an item on the scout's list changed
   ["task", ms, task]                     a background worker changed
 """
 import json
@@ -35,7 +35,7 @@ def compact_item(item):
     if task:
         task = {'id': task.get('task_id'), 'status': task.get('status'), 'title': task.get('title'),
                 'interim': first_paragraph(task.get('interim')), 'summary': first_paragraph(task.get('summary')),
-                'by': task.get('started_by') or 'dispatcher'}
+                'by': task.get('started_by') or 'scout'}
     return {'id': item['id'], 'content': item['content'], 'speaker': (item.get('source') or {}).get('speaker'),
             'origin': item['origin'], 'owner': item['owner'], 'owner_name': item.get('owner_name'),
             'status': item['status'], 'task': task}
@@ -84,7 +84,8 @@ class BoardFeed:
             elif kind == 'zoom_wake_decision' and event.get('decision') == 'wake':
                 self.trigger = self.last_human
                 return [['think', t]]
-            elif kind in ('background_notification_offered', 'dispatcher_speech_spoken'):
+            # dispatcher_speech_spoken: the same event in logs from before the scout was renamed.
+            elif kind in ('background_notification_offered', 'scout_speech_spoken', 'dispatcher_speech_spoken'):
                 self.trigger = ''
             elif kind == 'assistant_transcript' and event.get('text'):
                 return [['say', t, event['text'], self.trigger or '']]

@@ -16,7 +16,7 @@ Each run writes `summary.json` and the replayed scenes' JSONL traces under `outp
 | Direct control | One authorized acknowledgement in a quiet room | Pass |
 | Request under overlap | Bob's speech delays Ann's acknowledgement. Ann still gets one response and Bob's side conversation gets none. | Ann's pending wake decision is canceled |
 | Stale venue result | The Hall A result comes back after the team switches to Hall B. Record the discard and keep the old result out of voice and cards. | The voice model is offered the old result. The scripted provider submits fixture audio tagged with that result. |
-| Relevant result | Feed both variants the same late result. Require one card in each. Add one authorized voice delivery in the voice variant. | Requires the dispatcher and its card path |
+| Relevant result | Feed both variants the same late result. Require one card in each. Add one authorized voice delivery in the voice variant. | Requires the scout and its card path |
 
 The current replay checks that Ann receives a single response and that the late Hall A completion is discarded before task publication or voice. The stale-result fixture deliberately returns after the switch through the same boundary as a worker completion. The original baseline offered it to the voice model. The scripted audio represented that offer without measuring what a live model would say.
 

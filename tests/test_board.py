@@ -25,7 +25,7 @@ class BoardFeedTests(unittest.TestCase):
             {'type': 'transcript', 'elapsed_ms': 10, 'is_final': True, 'source': 'human', 'speaker': 'Priya', 'text': 'Sparkie, check the pool'},
             {'type': 'zoom_wake_decision', 'elapsed_ms': 20, 'decision': 'wake'},
             {'type': 'assistant_transcript', 'elapsed_ms': 30, 'text': 'On it.'},
-            {'type': 'dispatcher_speech_spoken', 'elapsed_ms': 40},
+            {'type': 'scout_speech_spoken', 'elapsed_ms': 40},
             {'type': 'assistant_transcript', 'elapsed_ms': 50, 'text': 'The pool is full.'},
         ]:
             out.extend(feed.feed(event))

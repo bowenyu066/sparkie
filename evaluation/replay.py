@@ -280,8 +280,8 @@ async def capture_baseline(scenes, scene_ids, output):
         scene = scenes[scene_id]
         print(f"\n{scene_id} — {scene['title']}")
         if "default" not in scene["checks"]:
-            print("  N/A   This comparison needs dispatcher results and an active card path.")
-            summary[scene_id] = {"status": "requires_dispatcher"}
+            print("  N/A   This comparison needs scout results and an active card path.")
+            summary[scene_id] = {"status": "requires_scout"}
             continue
         events = await run_baseline(scene_id, scene)
         filename = f"{scene_id}.jsonl"

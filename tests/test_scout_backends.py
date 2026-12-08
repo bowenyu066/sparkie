@@ -1,20 +1,21 @@
-"""Dispatcher backends with fake CLI processes: session reuse, deltas, restarts and failures."""
+"""Scout backends with fake CLI processes: session reuse, deltas, restarts and failures."""
 import asyncio
 import json
+import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
 
-from sparkie.dispatcher import DispatchRequest, DispatcherError
+from sparkie.scout import ScoutRequest, ScoutError
 from sparkie.codex_worker import DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL
-from sparkie.dispatcher_backends import (ClaudeCliBackend, CodexAppServerBackend, CodexExecBackend,
-                                         configured_dispatcher_backend)
+from sparkie.scout_backends import (ClaudeCliBackend, CodexAppServerBackend, CodexExecBackend,
+                                   configured_scout, configured_scout_backend)
 from test_codex_worker import FakeAppServer
 
 
 def request(lines, new_from, items='[]', reason='new lines'):
     rendered = [f'{n} [00:00] Ann: line {n}' for n in range(1, lines + 1)]
-    return DispatchRequest('instructions', '\n'.join(rendered), new_from, lines,
+    return ScoutRequest('instructions', '\n'.join(rendered), new_from, lines,
                            '\n'.join(rendered[new_from - 1:]), items, reason)
 
 
@@ -111,7 +112,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command[command.index('--effort') + 1], 'low')
         self.assertTrue(kwargs['start_new_session'])
         self.assertNotIn('ANTHROPIC_API_KEY', kwargs['env'])
-        self.assertTrue(Path(kwargs['cwd']).name.startswith('sparkie-dispatcher-'))
+        self.assertTrue(Path(kwargs['cwd']).name.startswith('sparkie-scout-'))
         self.assertEqual(backend.last_usage, {'input_tokens': 3})
         await backend.close()
         self.assertTrue(self.spawned[0].killed)
@@ -120,7 +121,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_lines_whose_reply_was_not_applied_are_flagged_not_repeated(self):
         backend = self.make([ok('garbage'), ok('{"actions": []}')])
         await backend.decide(request(2, 1))
-        # The dispatcher could not use that reply, so its cursor is still 0 and lines 1-2 come again.
+        # The scout could not use that reply, so its cursor is still 0 and lines 1-2 come again.
         await backend.decide(request(3, 1))
         second = self.spawned[0].received[1]
         self.assertNotIn('Ann: line 1', second)
@@ -133,7 +134,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_error_result_restarts_with_full_transcript(self):
         backend = self.make([{'type': 'result', 'subtype': 'error_during_execution', 'is_error': True}],
                             [ok('{"actions": []}')])
-        with self.assertRaises(DispatcherError) as caught:
+        with self.assertRaises(ScoutError) as caught:
             await backend.decide(request(2, 1))
         self.assertEqual(caught.exception.args[0], 'backend_error')
         self.assertTrue(self.spawned[0].killed)
@@ -144,7 +145,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_kills_the_process(self):
         backend = self.make([None], [ok('{"actions": []}')], timeout=0.05)
-        with self.assertRaises(DispatcherError) as caught:
+        with self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_timeout')
         self.assertTrue(self.spawned[0].killed)
@@ -153,7 +154,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_process_exit_is_reported_and_next_call_restarts(self):
         backend = self.make(['eof'], [ok('{"actions": []}')])
-        with self.assertRaises(DispatcherError) as caught:
+        with self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_exited')
         await backend.decide(request(2, 2))
@@ -173,7 +174,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
         backend = self.make([ok('{"actions": []}')], [ok('{"actions": []}')])
         await backend.decide(request(1, 1))
         changed = request(2, 2)
-        changed = DispatchRequest('other mode', *[getattr(changed, f) for f in
+        changed = ScoutRequest('other mode', *[getattr(changed, f) for f in
                                                  ('transcript', 'new_from', 'new_to', 'new_lines', 'items', 'reason')])
         await backend.decide(changed)
         self.assertEqual(len(self.spawned), 2)
@@ -198,7 +199,7 @@ class ClaudeBackendTests(unittest.IsolatedAsyncioTestCase):
         async def spawn(*command, **kwargs):
             raise FileNotFoundError(command[0])
         backend = ClaudeCliBackend(executable='/missing/claude', spawn=spawn)
-        with self.assertRaises(DispatcherError) as caught:
+        with self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_unavailable')
 
@@ -268,7 +269,7 @@ class CodexBackendTests(unittest.IsolatedAsyncioTestCase):
                               ({'delay': 1, 'timeout': 0.02}, 'backend_timeout')):
             with self.subTest(code=code, options=options):
                 backend = self.make(**options)
-                with self.assertRaises(DispatcherError) as caught:
+                with self.assertRaises(ScoutError) as caught:
                     await backend.decide(request(1, 1))
                 self.assertEqual(caught.exception.args[0], code)
         self.assertTrue(self.spawned[-1].killed)
@@ -337,7 +338,7 @@ class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
             process.say('{"actions": []}')
             process.finish()
         backend = self.make(commentary_only)
-        with self.assertRaises(DispatcherError) as caught:
+        with self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_error')
 
@@ -350,7 +351,7 @@ class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
                 process.emit({'id': message['id'], 'error': {'code': -1, 'message': '401 Unauthorized'}})
                 return
             original(process, message)
-        with mock.patch.object(FakeAppServer, 'receive', receive), self.assertRaises(DispatcherError) as caught:
+        with mock.patch.object(FakeAppServer, 'receive', receive), self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_login_expired')
         self.assertTrue(self.spawned[0].killed)
@@ -368,14 +369,14 @@ class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_temporary_folder(self):
         backend = self.make()
         with mock.patch('tempfile.TemporaryDirectory', side_effect=OSError), \
-                self.assertRaises(DispatcherError) as caught:
+                self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_unavailable')
 
     async def test_the_group_is_killed_when_the_server_exits_but_its_output_is_still_held(self):
         # The app-server died, but a command it started keeps the pipe open, so the turn never ends.
         backend = self.make(lambda p, t, a: setattr(p, 'returncode', 1), timeout=0.05)
-        with self.assertRaises(DispatcherError) as caught:
+        with self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_timeout')
         self.assertTrue(self.spawned[0].killed)
@@ -391,7 +392,7 @@ class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_new_instructions_start_over(self):
         backend = self.make()
         await backend.decide(request(1, 1))
-        await backend.decide(DispatchRequest('other mode', '1 [00:00] Ann: line 1', 1, 1, '', '[]', 'r'))
+        await backend.decide(ScoutRequest('other mode', '1 [00:00] Ann: line 1', 1, 1, '', '[]', 'r'))
         self.assertEqual(len(self.spawned), 2)
         self.assertTrue(self.spawned[0].killed)
 
@@ -424,7 +425,7 @@ class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
         for turn, options, code in cases:
             with self.subTest(code=code):
                 backend = self.make(turn, **options)
-                with self.assertRaises(DispatcherError) as caught:
+                with self.assertRaises(ScoutError) as caught:
                     await backend.decide(request(1, 1))
                 self.assertEqual(caught.exception.args[0], code)
                 self.assertTrue(self.spawned[0].killed)
@@ -442,28 +443,45 @@ class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_cli(self):
         backend = CodexAppServerBackend()
-        with mock.patch('shutil.which', return_value=None), self.assertRaises(DispatcherError) as caught:
+        with mock.patch('shutil.which', return_value=None), self.assertRaises(ScoutError) as caught:
             await backend.decide(request(1, 1))
         self.assertEqual(caught.exception.args[0], 'backend_unavailable')
 
 
 class ConfigTests(unittest.TestCase):
     def test_configured_backend(self):
-        backend = configured_dispatcher_backend({})
+        backend = configured_scout_backend({})
         self.assertIsInstance(backend, CodexAppServerBackend)
         self.assertEqual((backend.model, backend.effort), (DEFAULT_CODEX_MODEL, DEFAULT_CODEX_EFFORT))
-        backend = configured_dispatcher_backend({'SPARKIE_DISPATCHER_BACKEND': 'claude'})
+        backend = configured_scout_backend({'SPARKIE_SCOUT_BACKEND': 'claude'})
         self.assertIsInstance(backend, ClaudeCliBackend)
         self.assertIsNone(backend.model)
-        backend = configured_dispatcher_backend({'SPARKIE_DISPATCHER_BACKEND': 'codex-exec',
-                                                 'SPARKIE_DISPATCHER_MODEL': 'gpt-x',
-                                                 'SPARKIE_DISPATCHER_EFFORT': 'low',
-                                                 'SPARKIE_DISPATCHER_TIMEOUT': '30'})
+        backend = configured_scout_backend({'SPARKIE_SCOUT_BACKEND': 'codex-exec',
+                                                 'SPARKIE_SCOUT_MODEL': 'gpt-x',
+                                                 'SPARKIE_SCOUT_EFFORT': 'low',
+                                                 'SPARKIE_SCOUT_TIMEOUT': '30'})
         self.assertEqual((type(backend), backend.model, backend.effort, backend.timeout),
                          (CodexExecBackend, 'gpt-x', 'low', 30.0))
-        for env in ({'SPARKIE_DISPATCHER_BACKEND': 'devin'}, {'SPARKIE_DISPATCHER_TIMEOUT': '0'}):
+        for env in ({'SPARKIE_SCOUT_BACKEND': 'devin'}, {'SPARKIE_SCOUT_TIMEOUT': '0'}):
             with self.subTest(env=env), self.assertRaises(ValueError):
-                configured_dispatcher_backend(env)
+                configured_scout_backend(env)
+
+    def test_settings_from_before_the_rename_still_work_and_new_ones_win(self):
+        # The scout was called the dispatcher until 8 December 2026; older .env files must keep working.
+        backend = configured_scout_backend({'SPARKIE_DISPATCHER_BACKEND': 'codex-exec',
+                                            'SPARKIE_DISPATCHER_MODEL': 'gpt-old',
+                                            'SPARKIE_SCOUT_MODEL': 'gpt-new',
+                                            'SPARKIE_DISPATCHER_TIMEOUT': '12'})
+        self.assertEqual((type(backend), backend.model, backend.timeout), (CodexExecBackend, 'gpt-new', 12.0))
+        with tempfile.TemporaryDirectory() as folder:
+            scout = configured_scout(Path(folder), lambda *a, **k: None,
+                                     env={'SPARKIE_DISPATCHER': 'shadow', 'SPARKIE_DISPATCHER_INITIATIVE': 'quiet',
+                                          'SPARKIE_DISPATCHER_DRAIN_SECONDS': '2'})
+            self.assertEqual((scout.mode, scout.initiative, scout.drain_seconds), ('shadow', 'quiet', 2.0))
+            # A new name that is set, even to off or empty, wins over an old one still saying work.
+            for value in ('off', ''):
+                self.assertIsNone(configured_scout(Path(folder), lambda *a, **k: None,
+                                                   env={'SPARKIE_SCOUT': value, 'SPARKIE_DISPATCHER': 'work'}))
 
 
 if __name__ == '__main__':

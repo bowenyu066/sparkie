@@ -1,11 +1,11 @@
-"""Backends that turn a DispatchRequest into the dispatcher model's reply text.
+"""Backends that turn a ScoutRequest into the scout model's reply text.
 
 All reuse a local CLI login, as the task workers do, so no API key is needed:
 
 - CodexAppServerBackend (the default, "codex") keeps one `codex app-server` process with one
   ephemeral thread, like the Claude backend keeps one session: the first call sends the whole
   transcript, later calls only the new lines. It runs the same model as the task workers
-  (GPT 6.2 Sol at medium effort unless SPARKIE_DISPATCHER_MODEL / _EFFORT say otherwise).
+  (GPT 6.2 Sol at medium effort unless SPARKIE_SCOUT_MODEL / _EFFORT say otherwise).
 - ClaudeCliBackend keeps one `claude -p` process open in stream-json mode. The first call
   sends the whole transcript; later calls send only the lines that session has not seen,
   which keeps each call short and lets the CLI reuse its prompt cache. The process is
@@ -13,8 +13,8 @@ All reuse a local CLI login, as the task workers do, so no API key is needed:
 - CodexExecBackend ("codex-exec") runs one `codex exec` per call with the full transcript. It is
   slower (a cold start every time) but holds no state, so it is the simple fallback.
 
-No backend gives the model tools. Failures raise DispatcherError with a fixed code;
-the dispatcher keeps its read cursor and tries again on the next wake.
+No backend gives the model tools. Failures raise ScoutError with a fixed code;
+the scout keeps its read cursor and tries again on the next wake.
 """
 import asyncio
 import contextlib
@@ -28,12 +28,12 @@ import tempfile
 
 from .codex_worker import ALWAYS_OFF, CLEAN_OFF, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, AppServer, RpcError, \
     _failure_code
-from .dispatcher import Dispatcher, DispatcherError, MeetingTranscript
+from .scout import Scout, ScoutError, MeetingTranscript
 from .items import ItemList
 
 
 DEFAULT_TIMEOUT = 90.0
-# Model tools Codex would otherwise offer. The dispatcher only reads and replies.
+# Model tools Codex would otherwise offer. The scout only reads and replies.
 CODEX_DISABLED_FEATURES = ('shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'browser_use_external',
                            'in_app_browser', 'in_app_local_automation', 'computer_use', 'image_generation',
                            'view_image', 'sleep_tool', 'skill_search', 'tool_suggest')
@@ -80,7 +80,7 @@ class ClaudeCliBackend:
     def command(self, instructions):
         executable = self.executable or shutil.which('claude')
         if not executable:
-            raise DispatcherError('backend_unavailable')
+            raise ScoutError('backend_unavailable')
         command = [executable, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
                    '--verbose', '--system-prompt', instructions, '--tools', '', '--strict-mcp-config',
                    '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands']
@@ -105,13 +105,13 @@ class ClaudeCliBackend:
                 reply = await asyncio.wait_for(self._exchange(prompt), self.timeout)
             except TimeoutError:
                 await self._stop()
-                raise DispatcherError('backend_timeout') from None
-            except DispatcherError:
+                raise ScoutError('backend_timeout') from None
+            except ScoutError:
                 await self._stop()
                 raise
             except (OSError, ValueError, asyncio.IncompleteReadError):
                 await self._stop()
-                raise DispatcherError('backend_exited') from None
+                raise ScoutError('backend_exited') from None
             except asyncio.CancelledError:
                 # A half-finished exchange leaves the session out of step; start clean next time.
                 await self._stop()
@@ -120,7 +120,7 @@ class ClaudeCliBackend:
             return reply
 
     async def _start(self, instructions):
-        self.directory = tempfile.TemporaryDirectory(prefix='sparkie-dispatcher-')
+        self.directory = tempfile.TemporaryDirectory(prefix='sparkie-scout-')
         try:
             self.process = await self.spawn(
                 *self.command(instructions), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -129,7 +129,7 @@ class ClaudeCliBackend:
         except OSError:
             self.directory.cleanup()
             self.directory = None
-            raise DispatcherError('backend_unavailable') from None
+            raise ScoutError('backend_unavailable') from None
         self.instructions = instructions
         self.seen_to = 0
         self.sent_chars = 0
@@ -142,7 +142,7 @@ class ClaudeCliBackend:
         while True:
             line = await self.process.stdout.readline()
             if not line:
-                raise DispatcherError('backend_exited')
+                raise ScoutError('backend_exited')
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeDecodeError):
@@ -152,7 +152,7 @@ class ClaudeCliBackend:
             self.last_usage = event.get('usage')
             result = event.get('result')
             if event.get('is_error') or event.get('subtype') != 'success' or not isinstance(result, str):
-                raise DispatcherError('backend_error')
+                raise ScoutError('backend_error')
             self.sent_chars += len(result)
             return result
 
@@ -185,7 +185,7 @@ class CodexExecBackend:
     def command(self, directory, output):
         executable = self.executable or shutil.which('codex')
         if not executable:
-            raise DispatcherError('backend_unavailable')
+            raise ScoutError('backend_unavailable')
         # No user config (so no MCP servers or plugins), no rules, no shell and no web search.
         command = [executable, 'exec', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config',
                    '--ignore-rules', '-s', 'read-only', '--color', 'never', '--cd', directory,
@@ -201,7 +201,7 @@ class CodexExecBackend:
     async def decide(self, request):
         prompt = (f'{request.instructions}\n\nYou have no tools for this job and must not run commands. '
                   f'Read the request below and reply.\n\n{request.full_prompt()}')
-        with tempfile.TemporaryDirectory(prefix='sparkie-dispatcher-') as directory:
+        with tempfile.TemporaryDirectory(prefix='sparkie-scout-') as directory:
             output = Path(directory) / 'reply.txt'
             env = _login_env('OPENAI_API_KEY', 'CODEX_API_KEY', 'TINKER_API_KEY')
             try:
@@ -210,7 +210,7 @@ class CodexExecBackend:
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, cwd=directory,
                     env=env, start_new_session=True)
             except OSError:
-                raise DispatcherError('backend_unavailable') from None
+                raise ScoutError('backend_unavailable') from None
             try:
                 await asyncio.wait_for(process.communicate(prompt.encode()), self.timeout)
             except (Exception, asyncio.CancelledError) as exc:
@@ -219,16 +219,16 @@ class CodexExecBackend:
                     with contextlib.suppress(Exception):
                         await process.wait()
                 if isinstance(exc, TimeoutError):
-                    raise DispatcherError('backend_timeout') from None
+                    raise ScoutError('backend_timeout') from None
                 if isinstance(exc, (OSError, ValueError)):
-                    raise DispatcherError('backend_error') from None
+                    raise ScoutError('backend_error') from None
                 raise
             if process.returncode != 0:
-                raise DispatcherError('backend_error')
+                raise ScoutError('backend_error')
             try:
                 return output.read_text()
             except (OSError, UnicodeDecodeError):
-                raise DispatcherError('backend_error') from None
+                raise ScoutError('backend_error') from None
 
     async def close(self):
         return None
@@ -258,18 +258,18 @@ class CodexAppServerBackend:
                 reply = await asyncio.wait_for(self._decide(request), self.timeout)
             except TimeoutError:
                 await self._stop()
-                raise DispatcherError('backend_timeout') from None
-            except DispatcherError:
+                raise ScoutError('backend_timeout') from None
+            except ScoutError:
                 await self._stop()
                 raise
             except RpcError as exc:
                 await self._stop()
                 # The server refused a request (a login error, say) or went away mid-request.
-                raise DispatcherError('backend_exited' if str(exc) == 'codex_exited'
+                raise ScoutError('backend_exited' if str(exc) == 'codex_exited'
                                       else _backend_code({'message': str(exc)})) from None
             except (OSError, ValueError, AttributeError):
                 await self._stop()
-                raise DispatcherError('backend_exited') from None
+                raise ScoutError('backend_exited') from None
             except asyncio.CancelledError:
                 # A half-finished turn leaves the thread out of step; start clean next time.
                 await self._stop()
@@ -298,11 +298,11 @@ class CodexAppServerBackend:
     async def _start(self, instructions):
         executable = self.executable or shutil.which('codex')
         if not executable:
-            raise DispatcherError('backend_unavailable')
+            raise ScoutError('backend_unavailable')
         try:
-            self.directory = tempfile.TemporaryDirectory(prefix='sparkie-dispatcher-')
+            self.directory = tempfile.TemporaryDirectory(prefix='sparkie-scout-')
         except OSError:
-            raise DispatcherError('backend_unavailable') from None
+            raise ScoutError('backend_unavailable') from None
         try:
             self.process = await self.spawn(
                 executable, 'app-server', stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -311,11 +311,11 @@ class CodexAppServerBackend:
         except OSError:
             self.directory.cleanup()
             self.directory = None
-            raise DispatcherError('backend_unavailable') from None
+            raise ScoutError('backend_unavailable') from None
         self.server = AppServer(self.process)
         self.seen_to = 0
         self.sent_chars = 0
-        await self.server.request('initialize', {'clientInfo': {'name': 'sparkie-dispatcher', 'version': '1'}})
+        await self.server.request('initialize', {'clientInfo': {'name': 'sparkie-scout', 'version': '1'}})
         await self.server.notify('initialized')
         config = self.config()
         # Every MCP server in the owner's config is switched off by name: an empty table would only merge.
@@ -327,7 +327,7 @@ class CodexAppServerBackend:
             'ephemeral': True, 'developerInstructions': f'{instructions}\n\n{NO_TOOLS_NOTE}', 'config': config})
         self.thread = (started.get('thread') or {}).get('id')
         if not self.thread:
-            raise DispatcherError('backend_error')
+            raise ScoutError('backend_error')
         self.instructions = instructions
 
     async def _exchange(self, prompt):
@@ -341,7 +341,7 @@ class CodexAppServerBackend:
         while True:
             message = await self.server.notifications.get()
             if message is None:
-                raise DispatcherError(_backend_code(error) if error else 'backend_exited')
+                raise ScoutError(_backend_code(error) if error else 'backend_exited')
             method, params = message.get('method'), message.get('params') or {}
             if not isinstance(params, dict) or params.get('threadId') not in (None, self.thread):
                 continue
@@ -361,10 +361,10 @@ class CodexAppServerBackend:
                 if finished.get('id') not in (None, turn):
                     continue
                 if finished.get('status') != 'completed':
-                    raise DispatcherError(_backend_code(finished.get('error') if isinstance(
+                    raise ScoutError(_backend_code(finished.get('error') if isinstance(
                         finished.get('error'), dict) else error))
                 if not final:
-                    raise DispatcherError('backend_error')
+                    raise ScoutError('backend_error')
                 self.sent_chars += len(final)
                 return final
 
@@ -406,40 +406,48 @@ def _backend_code(error):
 BACKENDS = {'codex': CodexAppServerBackend, 'codex-exec': CodexExecBackend, 'claude': ClaudeCliBackend}
 
 
-def configured_dispatcher_backend(env=None):
-    """SPARKIE_DISPATCHER_BACKEND (codex, the default; codex-exec; or claude), _MODEL, _EFFORT and
+def _setting(env, suffix=''):
+    """SPARKIE_SCOUT<suffix>, or else the older SPARKIE_DISPATCHER<suffix>: the scout was called the
+    dispatcher until 8 December 2026, and existing .env files keep working."""
+    name = 'SPARKIE_SCOUT' + suffix
+    return env.get(name) if name in env else env.get('SPARKIE_DISPATCHER' + suffix)
+
+
+def configured_scout_backend(env=None):
+    """SPARKIE_SCOUT_BACKEND (codex, the default; codex-exec; or claude), _MODEL, _EFFORT and
     _TIMEOUT seconds."""
     env = os.environ if env is None else env
-    kind = env.get('SPARKIE_DISPATCHER_BACKEND') or 'codex'
+    kind = _setting(env, '_BACKEND') or 'codex'
     if kind not in BACKENDS:
-        raise ValueError('SPARKIE_DISPATCHER_BACKEND must be codex, codex-exec or claude')
-    timeout = float(env.get('SPARKIE_DISPATCHER_TIMEOUT') or DEFAULT_TIMEOUT)
+        raise ValueError('SPARKIE_SCOUT_BACKEND must be codex, codex-exec or claude')
+    timeout = float(_setting(env, '_TIMEOUT') or DEFAULT_TIMEOUT)
     if timeout <= 0:
-        raise ValueError('SPARKIE_DISPATCHER_TIMEOUT must be positive')
-    return BACKENDS[kind](model=env.get('SPARKIE_DISPATCHER_MODEL') or None,
-                          effort=env.get('SPARKIE_DISPATCHER_EFFORT') or None, timeout=timeout)
+        raise ValueError('SPARKIE_SCOUT_TIMEOUT must be positive')
+    return BACKENDS[kind](model=_setting(env, '_MODEL') or None,
+                          effort=_setting(env, '_EFFORT') or None, timeout=timeout)
 
 
-def configured_dispatcher(directory, emit, env=None, tasks=None):
-    """SPARKIE_DISPATCHER=shadow or work builds a dispatcher that keeps items.json in the session directory.
+def configured_scout(directory, emit, env=None, tasks=None):
+    """SPARKIE_SCOUT=shadow or work builds a scout that keeps items.json in the session directory.
 
     Work mode also starts background workers through the given task center. Unset or "off"
-    returns None, so the live session is unchanged. SPARKIE_DISPATCHER_DRAIN_SECONDS
-    (default 5) bounds how long shutdown waits for the last lines to be read. SPARKIE_DISPATCHER_INITIATIVE
-    is quiet, limited (default) or full; SPARKIE_DISPATCHER_PROACTIVE=1 is an older spelling of full.
+    returns None, so the live session is unchanged. SPARKIE_SCOUT_DRAIN_SECONDS
+    (default 5) bounds how long shutdown waits for the last lines to be read. SPARKIE_SCOUT_INITIATIVE
+    is quiet, limited (default) or full; _PROACTIVE=1 is an older spelling of full. Each setting
+    may also be spelled with the older SPARKIE_DISPATCHER prefix.
     """
     env = os.environ if env is None else env
-    mode = env.get('SPARKIE_DISPATCHER') or 'off'
+    mode = _setting(env, '') or 'off'
     if mode == 'off':
         return None
     if mode not in ('shadow', 'work'):
-        raise ValueError('SPARKIE_DISPATCHER must be off, shadow or work')
-    drain = float(env.get('SPARKIE_DISPATCHER_DRAIN_SECONDS') or 5)
+        raise ValueError('SPARKIE_SCOUT must be off, shadow or work')
+    drain = float(_setting(env, '_DRAIN_SECONDS') or 5)
     if not 0 <= drain <= 30:
-        raise ValueError('SPARKIE_DISPATCHER_DRAIN_SECONDS must be between 0 and 30')
-    initiative = (env.get('SPARKIE_DISPATCHER_INITIATIVE') or '').strip().lower() or (
-        'full' if (env.get('SPARKIE_DISPATCHER_PROACTIVE') or '0') == '1' else 'limited')
-    dispatcher = Dispatcher(configured_dispatcher_backend(env), ItemList(directory, emit), MeetingTranscript(), emit,
+        raise ValueError('SPARKIE_SCOUT_DRAIN_SECONDS must be between 0 and 30')
+    initiative = (_setting(env, '_INITIATIVE') or '').strip().lower() or (
+        'full' if (_setting(env, '_PROACTIVE') or '0') == '1' else 'limited')
+    scout = Scout(configured_scout_backend(env), ItemList(directory, emit), MeetingTranscript(), emit,
                             mode=mode, tasks=tasks, initiative=initiative)
-    dispatcher.drain_seconds = drain
-    return dispatcher
+    scout.drain_seconds = drain
+    return scout

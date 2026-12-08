@@ -1,12 +1,12 @@
-"""Background dispatcher: reads the whole meeting and keeps the item list.
+"""Background scout: reads the whole meeting and keeps the item list.
 
-The dispatcher is event-driven. Every finalized line wakes it, but a call that is already
+The scout is event-driven. Every finalized line wakes it, but a call that is already
 running is never cancelled: lines that arrive meanwhile wait and are read together on the
 next call. The backend (Claude, Codex or a test fake) only turns a request into a reply
 string; this module owns the prompt, the reply contract and what is allowed to change.
 
 Shadow mode only opens, updates and closes items, so it can run beside the existing Sparkie
-without changing what the meeting hears. Work mode also lets the dispatcher start, revise and
+without changing what the meeting hears. Work mode also lets the scout start, revise and
 cancel background workers for items; code carries those actions out through the task center
 and links each task to its item. A worker for a need nobody asked for gets research access
 only, enforced by the worker runtime rather than by the brief. Work mode can also ask Sparkie's
@@ -42,7 +42,7 @@ WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model', 'ac
                'cancel_worker': {'action', 'item'},
                'speak': {'action', 'item', 'message', 'kind'}}
 SPEECH_KINDS = ('result', 'offer', 'question', 'info', 'correction')
-# How much the dispatcher does unasked (owner's choice, 2026-12-05):
+# How much the scout does unasked (owner's choice, 2026-12-05):
 #   quiet:   only work the room accepted; speaks only such results and corrections.
 #   limited: (default) also researches a need nobody is handling once it has stayed open a while, and may offer
 #            help now and then; never asks questions or adds facts unprompted.
@@ -53,17 +53,17 @@ INITIATIVE_SPEECH = {'quiet': ('result', 'correction'), 'limited': ('result', 'c
 INITIATIVE_WAIT_SECONDS = 60.0  # limited: a need must stay open this long before unrequested work starts
 OFFER_GAP_SECONDS = 300.0       # limited: at most one offer this often
 MAX_SPEECH = 400
-SPEECH_GAP_SECONDS = 20.0     # at least this long between two things the dispatcher says unprompted
+SPEECH_GAP_SECONDS = 20.0     # at least this long between two things the scout says unprompted
 SPEECH_EXPIRY_SECONDS = 60.0  # a request that finds no quiet moment by then is dropped
 ACTIVE_TASK = ('queued', 'running')
-# Models the dispatcher may pick per worker (owner's choice: the dispatcher decides). A worker lists
+# Models the scout may pick per worker (owner's choice: the scout decides). A worker lists
 # its own as model_guide, (name, when to pick it) pairs; these Claude CLI aliases are the fallback.
 CLAUDE_MODEL_GUIDE = (('haiku', 'a quick fact lookup'), ('sonnet', 'ordinary research or a short draft'),
                       ('opus', 'hard multi-step work'), ('fable', 'only the hardest work where quality matters most'))
 WORKER_MODELS = tuple(name for name, _ in CLAUDE_MODEL_GUIDE)
 FINISHED_TASK = ('completed', 'failed', 'cancelled')
 
-INSTRUCTIONS = """You are the background dispatcher of Sparkie, an AI teammate that takes part in a live
+INSTRUCTIONS = """You are the background scout of Sparkie, an AI teammate that takes part in a live
 meeting by voice. Other parts of Sparkie answer people who address it directly. Your job is to
 follow the whole meeting and keep an accurate list of items: needs that Sparkie may act on.
 
@@ -227,26 +227,26 @@ def _tokens(text):
     return tokens
 
 
-class DispatcherError(RuntimeError):
+class ScoutError(RuntimeError):
     """Fixed reason codes only."""
 
 
 @dataclass
 class SpeechRequest:
-    """What the dispatcher hands to the voice. The voice calls check() right before it speaks:
+    """What the scout hands to the voice. The voice calls check() right before it speaks:
     None means go, 'wait' means not yet, anything else is the reason to drop the request. It
     reports the outcome once through done(status, reason)."""
     request_id: str
     item_id: str
     message: str
     kind: str
-    expires_at: float  # on the dispatcher's clock
+    expires_at: float  # on the scout's clock
     check: Callable
     done: Callable
 
 
 class MeetingTranscript:
-    """Numbered finalized lines as the dispatcher sees them, in arrival order."""
+    """Numbered finalized lines as the scout sees them, in arrival order."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -278,7 +278,7 @@ class MeetingTranscript:
 
 
 @dataclass(frozen=True)
-class DispatchRequest:
+class ScoutRequest:
     instructions: str
     transcript: str
     new_from: int
@@ -319,7 +319,7 @@ class DispatchRequest:
 
 def parse_reply(reply):
     if not isinstance(reply, str) or len(reply) > MAX_REPLY:
-        raise DispatcherError('invalid_reply')
+        raise ScoutError('invalid_reply')
     text = reply.strip()
     fenced = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text, re.S)
     if fenced:
@@ -327,21 +327,21 @@ def parse_reply(reply):
     try:
         value = json.loads(text)
     except ValueError:
-        raise DispatcherError('invalid_reply') from None
+        raise ScoutError('invalid_reply') from None
     if not isinstance(value, dict) or set(value) != {'actions'} or not isinstance(value['actions'], list):
-        raise DispatcherError('invalid_reply')
+        raise ScoutError('invalid_reply')
     if len(value['actions']) > MAX_ACTIONS:
-        raise DispatcherError('too_many_actions')
+        raise ScoutError('too_many_actions')
     return value['actions']
 
 
-class Dispatcher:
+class Scout:
     def __init__(self, backend, items, transcript, emit, *, mode='shadow', tasks=None, clock=time.monotonic,
                  initiative='limited'):
         if mode not in MODES:
-            raise ValueError('dispatcher mode must be shadow or work')
+            raise ValueError('scout mode must be shadow or work')
         if initiative not in INITIATIVES:
-            raise ValueError('dispatcher initiative must be quiet, limited or full')
+            raise ValueError('scout initiative must be quiet, limited or full')
         if mode == 'work' and tasks is None:
             raise ValueError('work mode needs a task center')
         self.backend, self.items, self.transcript, self.emit = backend, items, transcript, emit
@@ -350,7 +350,7 @@ class Dispatcher:
         self.models = tuple(getattr(getattr(tasks, 'worker', None), 'model_guide', None) or CLAUDE_MODEL_GUIDE)
         self.instructions = instructions_for(mode, initiative, self.models)
         self.last_offer_at = None
-        self.task_items = {}   # task id -> item id, for every worker this dispatcher started
+        self.task_items = {}   # task id -> item id, for every worker this scout started
         self.item_tasks = {}   # item id -> task id of its current worker
         self.task_records = {}  # task id -> the full task record shown on the item
         self.work_stopped = False
@@ -407,7 +407,7 @@ class Dispatcher:
             number = self.transcript.add(speaker, text, kind=kind, source_id=source_id)
         except Exception as exc:
             try:
-                self.emit('dispatcher_line_failed', line_kind=kind, error_type=type(exc).__name__)
+                self.emit('scout_line_failed', line_kind=kind, error_type=type(exc).__name__)
             except Exception:
                 pass
             return None
@@ -443,14 +443,14 @@ class Dispatcher:
         self.seen_items = {item['id'] for item in visible}
         self.seen_reports = {item['id']: self._report_basis(item['task'])
                              for item in visible if item.get('task')}
-        request = DispatchRequest(
+        request = ScoutRequest(
             instructions=self.instructions, transcript=self.transcript.render(1, upto),
             new_from=first, new_to=upto, new_lines=self.transcript.render(first, upto),
             items=json.dumps(visible, ensure_ascii=False, indent=1),
             reason='; '.join(reasons) or 'new lines')
         self.calls += 1
         started = self.clock()
-        self.emit('dispatcher_call_started', call=self.calls, new_from=first, new_to=upto,
+        self.emit('scout_call_started', call=self.calls, new_from=first, new_to=upto,
                   queued_reasons=len(reasons))
         try:
             reply = await self.backend.decide(request)
@@ -460,8 +460,8 @@ class Dispatcher:
         except Exception as exc:
             self.failures += 1
             # The cursor stays put, so the next wake rereads these lines instead of skipping them.
-            self.emit('dispatcher_call_failed', call=self.calls, new_from=first, new_to=upto,
-                      error_type=exc.args[0] if isinstance(exc, DispatcherError) else type(exc).__name__,
+            self.emit('scout_call_failed', call=self.calls, new_from=first, new_to=upto,
+                      error_type=exc.args[0] if isinstance(exc, ScoutError) else type(exc).__name__,
                       latency_ms=round((self.clock() - started) * 1000), consecutive_failures=self.failures)
             if reasons:
                 self.reasons[:0] = reasons
@@ -472,7 +472,7 @@ class Dispatcher:
                 r.get('ok') and isinstance(a, dict) and a.get('action') == 'open' and self._may_need_worker(r['id'])
                 for a, r in zip(actions, results)):
             # A new item's id exists only now. Look once more, so a direct request gets its
-            # worker even if the room goes quiet and no further line would wake the dispatcher.
+            # worker even if the room goes quiet and no further line would wake the scout.
             self.poke('new items were opened; start workers for those that need one now')
         if self.mode == 'work' and self.initiative == 'limited':
             for a, r in zip(actions, results):
@@ -481,16 +481,16 @@ class Dispatcher:
                     self._remind_when_ripe(r.get('id') or a.get('id'))  # also when someone gives a need back
         if any(r.get('error') == 'persist_failed' for r in results):
             # An action that could not be stored did not happen; reread these lines next time.
-            self.emit('dispatcher_cursor_held', reason='persist_failed', read_up_to=self.items.read_up_to)
+            self.emit('scout_cursor_held', reason='persist_failed', read_up_to=self.items.read_up_to)
             if reasons:
                 self.reasons[:0] = reasons
         else:
             try:
                 self.items.advance(upto, len(self.transcript))
             except (ItemError, OSError) as exc:
-                self.emit('dispatcher_cursor_failed',
+                self.emit('scout_cursor_failed',
                           error_type=str(exc) if isinstance(exc, ItemError) else type(exc).__name__)
-        self.emit('dispatcher_call_finished', call=self.calls, new_from=first, new_to=upto,
+        self.emit('scout_call_finished', call=self.calls, new_from=first, new_to=upto,
                   latency_ms=round((self.clock() - started) * 1000), actions=len(actions),
                   applied=sum(r['ok'] for r in results),
                   rejected=[r['error'] for r in results if not r['ok']],
@@ -538,7 +538,7 @@ class Dispatcher:
             if kind != 'open' and not (isinstance(target, str) and target in self.seen_items):
                 # An id the model never saw (for example a guess at the id of an item it is opening)
                 # could meanwhile belong to an item the voice opened.
-                self.emit('dispatcher_action_rejected', action=kind, item_id=target if isinstance(target, str) else None,
+                self.emit('scout_action_rejected', action=kind, item_id=target if isinstance(target, str) else None,
                           error='unknown_item')
                 return {'ok': False, 'error': 'unknown_item'}
         if kind == 'close' and action.get('status') == 'dropped' and self.mode == 'work':
@@ -547,7 +547,7 @@ class Dispatcher:
                 # Dropping stops the worker and ends the need, so it must not rest on a brief that has
                 # since changed, even if the revised work already finished.
                 self.poke(f"the worker for item {action['id']} was revised; decide again with its current brief")
-                self.emit('dispatcher_action_rejected', action=kind, item_id=action['id'], task_id=current,
+                self.emit('scout_action_rejected', action=kind, item_id=action['id'], task_id=current,
                           error='stale_revision')
                 return {'ok': False, 'error': 'stale_revision'}
         if kind in LIST_ACTIONS:
@@ -557,11 +557,11 @@ class Dispatcher:
             return result
         if self.mode == 'work' and kind in WORK_ACTIONS:
             if self.work_stopped:
-                self.emit('dispatcher_action_refused', action=kind, mode=self.mode, reason='work_stopped')
+                self.emit('scout_action_refused', action=kind, mode=self.mode, reason='work_stopped')
                 return {'ok': False, 'error': 'work_stopped'}
             return self._work(kind, action, upto)
         # Shadow mode refuses worker and speak actions.
-        self.emit('dispatcher_action_refused', action=kind if isinstance(kind, str) else None, mode=self.mode)
+        self.emit('scout_action_refused', action=kind if isinstance(kind, str) else None, mode=self.mode)
         return {'ok': False, 'error': 'not_allowed_in_mode'}
 
     def _work(self, kind, action, upto):
@@ -626,7 +626,7 @@ class Dispatcher:
                                               'status': 'in_progress'}, upto)
                     if not owner.get('ok'):
                         # The worker runs either way; the model sees it under "task" and can fix the item.
-                        self.emit('dispatcher_owner_update_failed', item_id=item_id, error=owner.get('error'))
+                        self.emit('scout_owner_update_failed', item_id=item_id, error=owner.get('error'))
             else:
                 if not active:
                     raise ItemError('no_running_worker')
@@ -650,14 +650,14 @@ class Dispatcher:
                 else:
                     self._tasks_call(self.tasks.cancel, task_id)
         except ItemError as exc:
-            self.emit('dispatcher_action_rejected', action=kind, item_id=item_id, task_id=task_id, error=str(exc))
+            self.emit('scout_action_rejected', action=kind, item_id=item_id, task_id=task_id, error=str(exc))
             return {'ok': False, 'error': str(exc)}
-        self.emit('dispatcher_work', action=kind, item_id=item_id, task_id=task_id)
+        self.emit('scout_work', action=kind, item_id=item_id, task_id=task_id)
         return {'ok': True, 'id': item_id, 'task_id': task_id}
 
     def handoff(self, request, artifact_title=None, accounts=False):
         """Sparkie's voice delegated a request. Start its worker here and open an asked item for it,
-        so the dispatcher sees the work at once. Only this path starts work for direct requests.
+        so the scout sees the work at once. Only this path starts work for direct requests.
 
         The item's source is the line of the addressed turn the voice is answering now, when it can
         be found; otherwise the latest human line, the best guess at the request (the voice may have
@@ -680,9 +680,9 @@ class Dispatcher:
                 # The request's transcript is not final yet: attach it to the first human line.
                 self.task_items[result['task_id']] = None
                 self.pending_handoffs.append((result['task_id'], request, artifact_title, None))
-                self.emit('dispatcher_handoff_pending', task_id=result['task_id'])
+                self.emit('scout_handoff_pending', task_id=result['task_id'])
         except Exception as exc:
-            self.emit('dispatcher_handoff_unlinked', task_id=result.get('task_id'), error=type(exc).__name__)
+            self.emit('scout_handoff_unlinked', task_id=result.get('task_id'), error=type(exc).__name__)
         return result
 
     def _answered_line(self, humans, request=''):
@@ -722,21 +722,21 @@ class Dispatcher:
             try:
                 self._attach(task_id, request, title, source or line)
             except Exception as exc:
-                self.emit('dispatcher_handoff_unlinked', task_id=task_id, error=type(exc).__name__)
+                self.emit('scout_handoff_unlinked', task_id=task_id, error=type(exc).__name__)
 
     def _attach(self, task_id, request, artifact_title, source):
         """Open the asked item for a voice hand-off and link its worker. If the item cannot be
         stored, the hand-off waits and is tried again on the next line; the worker runs regardless."""
         upto = len(self.transcript)
-        # Always a new item: matching it to one the dispatcher opened is a guess that could
-        # attach the work to the wrong request. The dispatcher closes its own duplicate.
+        # Always a new item: matching it to one the scout opened is a guess that could
+        # attach the work to the wrong request. The scout closes its own duplicate.
         opened = self.items.apply({
             'action': 'open', 'content': ' '.join(request.split())[:200], 'origin': 'asked',
             'speaker': source['speaker'][:80], 'line': source['n'], 'owner': 'sparkie'}, upto)
         if not opened.get('ok'):
             self.task_items[task_id] = None
             self.pending_handoffs.append((task_id, request, artifact_title, source))
-            self.emit('dispatcher_handoff_pending', task_id=task_id, error=opened.get('error'))
+            self.emit('scout_handoff_pending', task_id=task_id, error=opened.get('error'))
             return
         item_id = opened['id']
         self.task_items[task_id] = item_id
@@ -759,8 +759,8 @@ class Dispatcher:
         status = self.items.apply({'action': 'update', 'id': item_id, 'owner': 'sparkie', 'status': 'in_progress'}, upto)
         if not status.get('ok'):
             # The link holds; the model sees the running worker under "task" and can set the status.
-            self.emit('dispatcher_owner_update_failed', item_id=item_id, error=status.get('error'))
-        self.emit('dispatcher_handoff', item_id=item_id, task_id=task_id)
+            self.emit('scout_owner_update_failed', item_id=item_id, error=status.get('error'))
+        self.emit('scout_handoff', item_id=item_id, task_id=task_id)
         self.poke(f"Sparkie's voice handed item {item_id} to a worker")
 
     def revised(self, task_id, request, revision):
@@ -787,7 +787,7 @@ class Dispatcher:
 
     @staticmethod
     def _tasks_call(method, *args, **kwargs):
-        """Call the task center; any failure becomes a rejected action, never a dead dispatcher."""
+        """Call the task center; any failure becomes a rejected action, never a dead scout."""
         try:
             result = method(*args, **kwargs)
         except Exception as exc:
@@ -803,9 +803,9 @@ class Dispatcher:
         if current is not None and self.task_records[current].get('status') in ACTIVE_TASK:
             try:
                 self._tasks_call(self.tasks.cancel, current)
-                self.emit('dispatcher_work', action='cancel_worker', item_id=item_id, task_id=current, reason='item_closed')
+                self.emit('scout_work', action='cancel_worker', item_id=item_id, task_id=current, reason='item_closed')
             except ItemError as exc:
-                self.emit('dispatcher_action_rejected', action='cancel_worker', item_id=item_id, task_id=current,
+                self.emit('scout_action_rejected', action='cancel_worker', item_id=item_id, task_id=current,
                           error=str(exc))
 
     def _link(self, item_id, owner_task, **fields):
@@ -818,7 +818,7 @@ class Dispatcher:
             self.items.link_task(item_id, replace=True, **record)
         except (ItemError, OSError) as exc:
             # The memory record stays right and the next change rewrites the item in full.
-            self.emit('dispatcher_link_failed', item_id=item_id, error_type=type(exc).__name__)
+            self.emit('scout_link_failed', item_id=item_id, error_type=type(exc).__name__)
 
     # --- Speaking -------------------------------------------------------------------------
 
@@ -909,7 +909,7 @@ class Dispatcher:
             raise ItemError('voice_unavailable')
         self.pending_speech = request
         self._set_speech(request, 'queued')
-        self.emit('dispatcher_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind)
+        self.emit('scout_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind)
 
     @staticmethod
     def _report_basis(task):
@@ -933,7 +933,7 @@ class Dispatcher:
         if self._offer_too_soon(request.kind):
             return 'offer_too_soon'
         if not self.idle:
-            return 'wait'  # lines the dispatcher has not read yet might change its mind
+            return 'wait'  # lines the scout has not read yet might change its mind
         if self.last_speech_at is not None and self.clock() - self.last_speech_at < SPEECH_GAP_SECONDS:
             return 'wait'
         return None
@@ -949,13 +949,13 @@ class Dispatcher:
                     self.last_offer_at = self.last_speech_at
                 self.speech_said.setdefault(request.item_id, set()).add(self._normalized(request.message))
             self._set_speech(request, status, reason)
-            self.emit('dispatcher_speech_' + ('delivered' if status == 'handed_to_voice' else 'dropped'),
+            self.emit('scout_speech_' + ('delivered' if status == 'handed_to_voice' else 'dropped'),
                       request_id=request.request_id, item_id=request.item_id, reason=reason)
             if status != 'handed_to_voice' and reason not in ('replaced', 'withdrawn', 'meeting_ending'):
                 self.poke(f'your speech about item {request.item_id} was not delivered ({reason})')
         except Exception as exc:
             try:
-                self.emit('dispatcher_speech_hook_failed', error_type=type(exc).__name__)
+                self.emit('scout_speech_hook_failed', error_type=type(exc).__name__)
             except Exception:
                 pass
 
@@ -1005,7 +1005,7 @@ class Dispatcher:
             if status == 'running' and previous not in FINISHED_TASK and isinstance(interim, str) and \
                     (interim, reported_at) != (record.get('interim'), record.get('interim_at')):
                 # Where the work stands so far. The voice reports it for requests it started; for work
-                # this dispatcher started, the dispatcher decides whether the room should hear it.
+                # this scout started, the scout decides whether the room should hear it.
                 news = job.get('interim_news', True) is not False
                 self._link(item_id, task_id, status=status, interim=interim[:MAX_TASK_SUMMARY], interim_at=reported_at,
                            interim_news=news)
@@ -1031,7 +1031,7 @@ class Dispatcher:
                 self.poke(f'the worker for item {item_id} {status}')
         except Exception as exc:
             try:
-                self.emit('dispatcher_task_hook_failed', error_type=type(exc).__name__)
+                self.emit('scout_task_hook_failed', error_type=type(exc).__name__)
             except Exception:
                 pass
 
@@ -1077,7 +1077,7 @@ class Dispatcher:
                 try:
                     await asyncio.wait_for(asyncio.shield(self.task), drain_seconds)
                 except TimeoutError:
-                    self.emit('dispatcher_drain_timeout', unread=len(self.transcript) - self.items.read_up_to)
+                    self.emit('scout_drain_timeout', unread=len(self.transcript) - self.items.read_up_to)
                 except Exception:
                     pass
                 self.draining = False
@@ -1089,19 +1089,19 @@ class Dispatcher:
 
 class VoiceTasks:
     """The task center as Sparkie's voice sees it in work mode: new and revised tasks go through
-    the dispatcher, so every task belongs to an item; everything else is the task center itself."""
+    the scout, so every task belongs to an item; everything else is the task center itself."""
 
-    def __init__(self, center, dispatcher):
-        self.center, self.dispatcher = center, dispatcher
+    def __init__(self, center, scout):
+        self.center, self.scout = center, scout
 
     def submit(self, request, artifact_title=None, accounts=False):
-        return self.dispatcher.handoff(request, artifact_title, accounts)
+        return self.scout.handoff(request, artifact_title, accounts)
 
     def update(self, task_id, request, accounts=False):
         result = self.center.update(task_id, request, accounts) if accounts else self.center.update(task_id, request)
         if isinstance(result, dict) and not result.get('error'):
             try:
-                self.dispatcher.revised(task_id, request, result.get('revision'))
+                self.scout.revised(task_id, request, result.get('revision'))
             except Exception:
                 pass
         return result

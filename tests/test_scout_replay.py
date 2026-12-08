@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sparkie.dispatcher_replay import load_meeting, percentile, replay
+from sparkie.scout_replay import load_meeting, percentile, replay
 
 
 class Backend:
@@ -88,7 +88,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary['read_lag_s'], {'n': 0, 'p50': None, 'p90': None, 'max': None})
 
     async def test_work_replay_uses_dry_workers_and_reports_them(self):
-        from sparkie.dispatcher_replay import DryWorker
+        from sparkie.scout_replay import DryWorker
 
         class WorkBackend(Backend):
             async def decide(self, request):

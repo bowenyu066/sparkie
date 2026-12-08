@@ -20,7 +20,7 @@ from .realtime_audio import RealtimeLocalAudio
 from .browser_audio import BrowserAudio
 from .task_center import TranscriptLedger, TaskCenter
 from .task_workers import configured_task_worker
-from .dispatcher_backends import configured_dispatcher
+from .scout_backends import configured_scout
 from .event_output import EventOutput
 from .semantic_turns import SEMANTIC_EAGERNESS, SemanticTurnEars
 from .tinker_voice import TinkerVoiceAgent, TINKER_VOICE_MODEL
@@ -30,7 +30,7 @@ from .board import BoardFeed
 from .screen_share import ScreenShare
 
 
-SHADOW_EVENT_PREFIXES = ('dispatcher_', 'item_')
+SHADOW_EVENT_PREFIXES = ('scout_', 'item_')
 SHUTDOWN_BUDGET_SECONDS = 7.0
 
 
@@ -115,7 +115,7 @@ async def run(args):
     log = (directory / 'events.jsonl').open('a')
     started = time.monotonic()
     agent = None
-    dispatcher = None
+    scout = None
     log_write_failures = [0]
     board = BoardFeed()
     board_fallback = []  # holds a marker while a camera board may still fall back to sharing
@@ -132,12 +132,12 @@ async def run(args):
             if kind == 'assistant_transcript' and event.get('text'):
                 asyncio.get_running_loop().create_task(
                     workspace.utterance(event['text'], 'sparkie', 'bot'))
-                if dispatcher is not None:
-                    dispatcher.sparkie_line(event['text'], source_id=fields.get('item_id'))
+                if scout is not None:
+                    scout.sparkie_line(event['text'], source_id=fields.get('item_id'))
         elif kind == 'human_turn_committed':
             ledger.append({**event, 'event_id': 'control:' + fields['turn_id']})
-            if dispatcher is not None and event.get('text'):
-                dispatcher.human_line(fields.get('speaker') or 'Participant', fields['text'],
+            if scout is not None and event.get('text'):
+                scout.human_line(fields.get('speaker') or 'Participant', fields['text'],
                                       source_id='control:' + fields['turn_id'])
             if event.get('text'):
                 asyncio.get_running_loop().create_task(
@@ -157,8 +157,8 @@ async def run(args):
                     share_workspace(meeting, workspace, emit, mode='share'))
         elif kind == 'background_task':
             asyncio.get_running_loop().create_task(workspace.task_update(fields))
-            if dispatcher is not None:
-                dispatcher.task_changed(fields)
+            if scout is not None:
+                scout.task_changed(fields)
             # Media belongs on the workspace channel, never the voice/audio pipe.
             if fields.get('artifact'):
                 event['artifact'] = {k: v for k, v in fields['artifact'].items() if k != 'content'}
@@ -172,7 +172,7 @@ async def run(args):
             except (OSError, ValueError):
                 # A full disk must not stop task results or speech from reaching the meeting.
                 log_write_failures[0] += 1
-        # Shadow dispatcher telemetry stays in events.jsonl; in browser mode stdout is the media pipe.
+        # Shadow scout telemetry stays in events.jsonl; in browser mode stdout is the media pipe.
         if not kind.startswith(SHADOW_EVENT_PREFIXES):
             console.publish(line)
     browser_transport = transport_name == 'browser'
@@ -211,23 +211,24 @@ async def run(args):
             wake_router = DevinWakeRouter(model=os.getenv('SPARKIE_WAKE_MODEL') or 'gemini-3-5-flash-minimal')
         elif router_mode != 'rules':
             raise ValueError('SPARKIE_WAKE_ROUTER must be rules, openrouter or devin')
-    # SPARKIE_DISPATCHER=shadow runs the background dispatcher beside the current agent and only
+    # SPARKIE_SCOUT=shadow runs the background scout beside the current agent and only
     # keeps the item list (items.json); work also lets it start workers. The meeting hears no difference,
-    # and a bad shadow setting turns the dispatcher off instead of stopping the meeting.
-    dispatcher_config_error = None
+    # and a bad shadow setting turns the scout off instead of stopping the meeting.
+    scout_config_error = None
     try:
-        dispatcher = configured_dispatcher(directory, emit, tasks=center)
+        scout = configured_scout(directory, emit, tasks=center)
     except ValueError as exc:
-        dispatcher_config_error = str(exc)
+        scout_config_error = str(exc)
     # Mirror the session into a meeting workspace when the server is reachable;
     # every client failure degrades to a no-op so the meeting is unaffected.
     from .workspace_client import WorkspaceClient
     workspace = WorkspaceClient(os.getenv('SPARKIE_WORKSPACE_SERVER') or '127.0.0.1:8790')
     voice_tasks = center
-    if dispatcher is not None and dispatcher.mode == 'work':
-        # Work mode: the voice's hand-offs become items with workers, owned by the dispatcher.
-        from .dispatcher import VoiceTasks
-        voice_tasks = VoiceTasks(center, dispatcher)
+    if scout is not None and scout.mode == 'work':
+        # Work mode: the voice's hand-offs start their workers at once and are entered on the scout's
+        # item list, so the scout knows about them; it never sits between the voice and the worker.
+        from .scout import VoiceTasks
+        voice_tasks = VoiceTasks(center, scout)
     if tinker:
         agent = TinkerVoiceAgent(os.environ['TINKER_API_KEY'], audio, voice_tasks, emit,
                                  model=os.getenv('TINKER_VOICE_MODEL') or TINKER_VOICE_MODEL, language=args.language,
@@ -236,8 +237,8 @@ async def run(args):
         agent = RealtimeAgent(os.environ['OPENAI_API_KEY'], audio, voice_tasks, emit,
                               model=os.getenv('OPENAI_REALTIME_MODEL') or 'gpt-realtime-2.1',
                               output_policy=output_policy, wake_router=wake_router, workspace=workspace)
-    if dispatcher is not None and dispatcher.mode == 'work':
-        dispatcher.voice = agent  # the dispatcher may ask the voice to speak (dispatcher.speak)
+    if scout is not None and scout.mode == 'work':
+        scout.voice = agent  # the scout may ask the voice to speak (scout.speak)
     dg_ready = asyncio.Event()
     stt_model = (os.getenv('OPENAI_STT_MODEL') or 'gpt-4o-mini-transcribe') if stt == 'openai' else (
         os.getenv('DEEPGRAM_MODEL') or 'nova-3')
@@ -316,8 +317,8 @@ async def run(args):
                     continue
                 ledger.append(record)
                 emit('transcript', **asdict(record))
-                if dispatcher is not None and record.is_final:
-                    dispatcher.human_line(record.speaker, record.text, source_id=record.event_id)
+                if scout is not None and record.is_final:
+                    scout.human_line(record.speaker, record.text, source_id=record.event_id)
                 if output_policy is not None or tinker:
                     handling_transcript = True
                     await agent.human_transcript(asdict(record))
@@ -445,11 +446,11 @@ async def run(args):
              transport=transport_name, voice_provider=voice_provider)
         emit('task_backend_config', backend=worker.backend, model=worker.model, max_parallel=center.max_parallel)
         center.start()
-        if dispatcher_config_error is not None:
-            emit('dispatcher_config_failed', error=dispatcher_config_error)
-        if dispatcher is not None:
-            emit('dispatcher_config', **dispatcher.summary())
-            dispatcher.start()
+        if scout_config_error is not None:
+            emit('scout_config_failed', error=scout_config_error)
+        if scout is not None:
+            emit('scout_config', **scout.summary())
+            scout.start()
         emit('transcription_config', provider=stt, model=stt_model,
              language=args.language, sample_rate=32000 if participant_stt else 24000,
              input_mode='per_participant' if participant_stt else 'mixed',
@@ -518,9 +519,9 @@ async def run(args):
         notifier = asyncio.create_task(agent.notify_tasks())
         running.extend([capturer, sender, control, notifier])
         done, _ = await asyncio.wait([rt, capturer, sender, stopper, notifier], return_when=asyncio.FIRST_COMPLETED)
-        if dispatcher is not None:
+        if scout is not None:
             # The meeting is over for new work; the flush below may still feed it final lines.
-            dispatcher.stop_work()
+            scout.stop_work()
         for task in done:
             task.result()
         if dg.done():
@@ -553,9 +554,9 @@ async def run(args):
         shutdown_started = time.monotonic()
         for task in running:
             task.cancel()
-        if dispatcher is not None:
-            # No new workers once shutdown starts; the dispatcher may still read the last lines.
-            dispatcher.stop_work()
+        if scout is not None:
+            # No new workers once shutdown starts; the scout may still read the last lines.
+            scout.stop_work()
         # Persist task cancellation before waiting for provider socket cleanup.
         # The web supervisor may terminate an unresponsive process after ten seconds.
         await center.close()
@@ -565,16 +566,16 @@ async def run(args):
         except Exception as exc:
             reason = 'failed'
             emit('audio_cleanup_failed', error_type=type(exc).__name__)
-        dispatcher_summary = None
-        if dispatcher is not None:
-            # After leaving the meeting, the dispatcher may read the last lines, but only inside one
+        scout_summary = None
+        if scout is not None:
+            # After leaving the meeting, the scout may read the last lines, but only inside one
             # shutdown budget, so the report is written before the supervisor's ten-second kill.
             remaining = SHUTDOWN_BUDGET_SECONDS - (time.monotonic() - shutdown_started)
             try:
-                await dispatcher.close(drain_seconds=max(0.0, min(dispatcher.drain_seconds, remaining)))
+                await scout.close(drain_seconds=max(0.0, min(scout.drain_seconds, remaining)))
             except Exception as exc:
-                emit('dispatcher_close_failed', error_type=type(exc).__name__)
-            dispatcher_summary = dispatcher.summary()
+                emit('scout_close_failed', error_type=type(exc).__name__)
+            scout_summary = scout.summary()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
         report = {'session_id': session_id, 'exit_reason': reason, 'transport': transport_name,
@@ -586,8 +587,8 @@ async def run(args):
                                        key=lambda r: (r.get('timestamp_ms', 0), r.get('event_id', '')))}
         if failure is not None:
             report['failure'] = failure
-        if dispatcher_summary is not None:
-            report['dispatcher'] = dispatcher_summary
+        if scout_summary is not None:
+            report['scout'] = scout_summary
         try:
             emit('session_stopped', **report)
             await workspace.end_meeting()

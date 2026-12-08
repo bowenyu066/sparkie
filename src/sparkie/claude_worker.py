@@ -67,7 +67,7 @@ WORKER_INSTRUCTIONS = (
     + ARTIFACT_INSTRUCTIONS)
 
 # Meeting work defaults (owner's choice, 2026-12-06): a fast capable model at medium effort, so a
-# lookup returns while the room still cares. CLAUDE_MODEL / CLAUDE_EFFORT override; the dispatcher
+# lookup returns while the room still cares. CLAUDE_MODEL / CLAUDE_EFFORT override; the scout
 # can still ask for a stronger model per task.
 # The room hears from a running task on a clock, not on the model's own sense of time: if no
 # interim report came by FIRST_REPORT_SECONDS the worker gets a time check, and again every

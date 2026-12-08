@@ -543,9 +543,9 @@ class ProcessTreeTests(unittest.TestCase):
 
 
 class WiringTests(unittest.IsolatedAsyncioTestCase):
-    def test_the_dispatcher_offers_the_workers_own_models(self):
+    def test_the_scout_offers_the_workers_own_models(self):
         from sparkie.codex_worker import CODEX_MODELS
-        from sparkie.dispatcher import instructions_for
+        from sparkie.scout import instructions_for
         text = instructions_for('work', models=CODEX_MODELS)
         self.assertIn('"gpt-6.2-astra" for', text)
         self.assertIn('"model": "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-terra"', text)

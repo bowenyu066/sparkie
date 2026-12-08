@@ -113,22 +113,22 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.agent.ws = WS()
 
     def speech_request(self, verdicts):
-        from sparkie.dispatcher import SpeechRequest
+        from sparkie.scout import SpeechRequest
         outcomes = []
         request = SpeechRequest('s1', 'i3', 'Hall B seats 300 and is free on Friday.', 'result', 0,
                                 check=lambda: verdicts.pop(0) if len(verdicts) > 1 else verdicts[0],
                                 done=lambda status, reason=None: outcomes.append((status, reason)))
         return request, outcomes
 
-    async def test_dispatcher_speech_waits_for_its_check_and_a_free_floor(self):
+    async def test_scout_speech_waits_for_its_check_and_a_free_floor(self):
         request, outcomes = self.speech_request(['wait', None])
         self.assertTrue(self.agent.queue_speech(request))
-        await self.agent._dispatcher_speech()  # the dispatcher says not yet
+        await self.agent._scout_speech()  # the scout says not yet
         self.agent.user_speaking = True
-        await self.agent._dispatcher_speech()  # someone is talking
+        await self.agent._scout_speech()  # someone is talking
         self.assertEqual((self.sent, outcomes), ([], []))
         self.agent.user_speaking = False
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         self.assertEqual([e['type'] for e in self.sent], ['conversation.item.create', 'response.create'])
         text = self.sent[0]['item']['content'][0]['text']
         self.assertIn('Hall B seats 300', text)
@@ -145,10 +145,10 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
         self.assertEqual(outcomes, [('handed_to_voice', None)])
 
-    async def test_dispatcher_speech_the_voice_chose_not_to_say_is_not_delivered(self):
+    async def test_scout_speech_the_voice_chose_not_to_say_is_not_delivered(self):
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
         self.assertEqual(outcomes, [('not_delivered', 'voice_chose_silence')])
@@ -156,7 +156,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_planner_speech_cannot_start_work(self):
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
         await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
                                  'call_id': 'c', 'name': 'delegate_task', 'arguments': '{"request": "book it"}'})
@@ -166,7 +166,7 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_planner_speech_tool_follow_up_gets_no_reminder_to_speak(self):
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
         await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
                                  'call_id': 'c', 'name': 'list_artifacts', 'arguments': '{}'})
@@ -187,38 +187,38 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         self.audio.outputs['a1'] = SimpleNamespace(item_id='a1', generated=96000, finished=False,
                                                    cancelled=threading.Event(), played_ms=lambda now=None: 1500)
         self.agent.answering['items'].add('a1')
         self.agent.invalidate_wake()
         self.assertEqual(outcomes, [('handed_to_voice', None)])
 
-    async def test_dispatcher_speech_gets_its_own_delivery_context(self):
+    async def test_scout_speech_gets_its_own_delivery_context(self):
         self.agent.recovery['old'] = {'item_id': 'old', 'text': 'An interrupted draft.'}
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         notes = [m['item']['content'][0]['text'] for m in self.sent if m['type'] == 'conversation.item.create']
         self.assertIn('say only what the planner asked you to say', notes[-1])
         self.assertNotIn('latest human turn', notes[-1])
 
-    async def test_dispatcher_speech_cut_before_the_room_heard_it_goes_back_to_the_dispatcher(self):
+    async def test_scout_speech_cut_before_the_room_heard_it_goes_back_to_the_scout(self):
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
         await self.agent.interrupt()
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'cancelled'}})
         self.assertEqual(outcomes, [('not_delivered', 'cut_off')])
 
-    async def test_dispatcher_rechecks_ownership_before_releasing_held_audio(self):
+    async def test_scout_rechecks_ownership_before_releasing_held_audio(self):
         import base64
         self.agent.hold_preambles = True
         verdicts = [None]
         request, outcomes = self.speech_request(verdicts)
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'dispatch'}})
         item = {'response_id': 'dispatch', 'item_id': 'held-result'}
         await self.agent.handle({'type': 'response.output_audio.delta', **item,
@@ -231,15 +231,15 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('assistant_transcript', self.events)
         self.assertEqual(outcomes, [('not_delivered', 'item_owned_by_person')])
 
-    async def test_dispatcher_speech_that_fails_its_check_is_dropped_unspoken(self):
+    async def test_scout_speech_that_fails_its_check_is_dropped_unspoken(self):
         request, outcomes = self.speech_request(['item_owned_by_person'])
         self.agent.queue_speech(request)
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         self.assertEqual((self.sent, outcomes), ([], [('not_delivered', 'item_owned_by_person')]))
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
         self.agent.withdraw_speech('s1')
-        await self.agent._dispatcher_speech()
+        await self.agent._scout_speech()
         self.assertEqual((self.sent, outcomes), ([], []))
 
     async def test_delegate_asks_for_accounts_only_when_the_voice_says_so(self):

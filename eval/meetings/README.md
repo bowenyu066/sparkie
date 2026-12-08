@@ -3,9 +3,9 @@
 Each `.jsonl` file is an invented meeting, one turn per line: `{"at": seconds, "speaker": ..., "text": ...}`.
 A speaker named `Sparkie` is replayed as Sparkie's own speech. A Sparkie line may carry
 `"handoff": {"request": ..., "title": ...}`: in a work-mode replay that is the voice handing the request to a
-worker at that moment, as `delegate_task` would in a live meeting. Run one through the shadow dispatcher with
+worker at that moment, as `delegate_task` would in a live meeting. Run one through the shadow scout with
 
-    PYTHONPATH=src uv run python -m sparkie.dispatcher_replay eval/meetings/workshop_planning.jsonl --speed 1
+    PYTHONPATH=src uv run python -m sparkie.scout_replay eval/meetings/workshop_planning.jsonl --speed 1
 
 `workshop_planning.jsonl` (about 9.5 minutes, four people) contains, on purpose:
 

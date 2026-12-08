@@ -104,7 +104,7 @@ class TaskCenter:
                 raise
             self.emit('task_save_failed', task_id=job['task_id'], status=job['status'], error_type=type(exc).__name__)
         self.emit('background_task', **{k: v for k, v in job.items() if k != 'snapshot'})
-        # Results of dispatcher-started work are not spoken from here; the dispatcher decides that.
+        # Results of scout-started work are not spoken from here; the scout decides that.
         if announce and job['status'] in ('completed', 'failed') and job['task_id'] not in self.notified:
             self.notified.add(job['task_id'])
             self.notifications.put_nowait(self.status(job['task_id']))
@@ -115,7 +115,7 @@ class TaskCenter:
 
     def _interim(self, job, text, news=True):
         """A running worker reported where it stands. Keep it for status questions and, for work the
-        voice announces, queue it to be said; dispatcher-started work is reported by the dispatcher."""
+        voice announces, queue it to be said; scout-started work is reported by the scout."""
         reports = job.setdefault('interim_reports', [])
         if reports and reports[-1]['text'] == text:
             return

@@ -382,7 +382,7 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_planner_speech_does_not_carry_results(self):
         job = self.completed_job()
-        self.policy.open('dispatcher_speech')
+        self.policy.open('scout_speech')
         await self.agent._request_response(unprompted='planner')
         self.assertFalse(any('Delivery context' in json.dumps(m) for m in self.sent))
         self.assertEqual(job['announcement']['state'], 'pending')

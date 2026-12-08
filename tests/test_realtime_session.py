@@ -215,8 +215,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads((session / 'run.json').read_text())['exit_reason'], 'completed')
 
 
-class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
-    async def test_shadow_dispatcher_reads_final_lines_and_sparkie_speech_and_saves_items(self):
+class ShadowScoutSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shadow_scout_reads_final_lines_and_sparkie_speech_and_saves_items(self):
         from sparkie.contracts import TranscriptEvent
 
         class Audio:
@@ -271,8 +271,8 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             old_umask = os.umask(0o077)
             try:
                 with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake', 'DEEPGRAM_API_KEY': 'fake', 'SPARKIE_STT': 'deepgram',
-                                             'SPARKIE_DISPATCHER': 'shadow'}), \
-                     patch('sparkie.dispatcher_backends.configured_dispatcher_backend', return_value=Backend()), \
+                                             'SPARKIE_SCOUT': 'shadow'}), \
+                     patch('sparkie.scout_backends.configured_scout_backend', return_value=Backend()), \
                      patch.object(realtime_session, 'RealtimeLocalAudio', Audio), \
                      patch.object(realtime_session, 'RealtimeAgent', Agent), \
                      patch.object(realtime_session, 'DeepgramEars', Ears), \
@@ -282,7 +282,7 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
                 os.umask(old_umask)
                 stream.close()
             self.assertNotIn('item_changed', console.getvalue(), 'shadow telemetry stays off the stdout pipe')
-            self.assertNotIn('dispatcher_call', console.getvalue())
+            self.assertNotIn('scout_call', console.getvalue())
             session = next(Path(directory).iterdir())
             report = json.loads((session / 'run.json').read_text())
             self.assertEqual(result, 0, report.get('failure'))
@@ -297,16 +297,16 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item['content'] for item in items['items']], ['Size of Hall A'])
             self.assertEqual(items['read_up_to'], 2)
             events = [json.loads(line)['type'] for line in (session / 'events.jsonl').read_text().splitlines()]
-            self.assertIn('dispatcher_config', events)
+            self.assertIn('scout_config', events)
             self.assertIn('item_changed', events)
             report = json.loads((session / 'run.json').read_text())
-            self.assertEqual(report['dispatcher']['items'], {'open': 1})
-            self.assertEqual(report['dispatcher']['backend'], 'fake')
+            self.assertEqual(report['scout']['items'], {'open': 1})
+            self.assertEqual(report['scout']['backend'], 'fake')
 
-    async def test_work_mode_routes_voice_hand_offs_through_the_dispatcher(self):
+    async def test_work_mode_routes_voice_hand_offs_through_the_scout(self):
         from sparkie.contracts import TranscriptEvent
-        from sparkie.dispatcher import VoiceTasks
-        from sparkie.dispatcher_replay import DryWorker
+        from sparkie.scout import VoiceTasks
+        from sparkie.scout_replay import DryWorker
 
         class Audio:
             captured_samples = 0
@@ -329,7 +329,7 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
                 Agent.tasks = center
             async def run(self):
                 for _ in range(200):
-                    if len(Agent.tasks.dispatcher.transcript):
+                    if len(Agent.tasks.scout.transcript):
                         break
                     await asyncio.sleep(0.005)
                 Agent.result = Agent.tasks.submit('Find how many people Hall A seats.', artifact_title='Hall A')
@@ -362,8 +362,8 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             old_umask = os.umask(0o077)
             try:
                 with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake', 'DEEPGRAM_API_KEY': 'fake', 'SPARKIE_STT': 'deepgram',
-                                             'SPARKIE_DISPATCHER': 'work'}), \
-                     patch('sparkie.dispatcher_backends.configured_dispatcher_backend', return_value=Backend()), \
+                                             'SPARKIE_SCOUT': 'work'}), \
+                     patch('sparkie.scout_backends.configured_scout_backend', return_value=Backend()), \
                      patch.object(realtime_session, 'configured_task_worker', return_value=DryWorker(0.01)), \
                      patch.object(realtime_session, 'RealtimeLocalAudio', Audio), \
                      patch.object(realtime_session, 'RealtimeAgent', Agent), \
@@ -383,7 +383,7 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(items[0]['task']['task_id'], Agent.result['task_id'])
             self.assertEqual(items[0]['task']['started_by'], 'voice')
 
-    async def test_bad_shadow_setting_turns_dispatcher_off_but_meeting_runs(self):
+    async def test_bad_shadow_setting_turns_scout_off_but_meeting_runs(self):
         class Audio:
             captured_samples = 0
             audio_origin = None
@@ -421,7 +421,7 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             old_umask = os.umask(0o077)
             try:
                 with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake', 'DEEPGRAM_API_KEY': 'fake', 'SPARKIE_STT': 'deepgram',
-                                             'SPARKIE_DISPATCHER': 'shadow', 'SPARKIE_DISPATCHER_BACKEND': 'devin'}), \
+                                             'SPARKIE_SCOUT': 'shadow', 'SPARKIE_SCOUT_BACKEND': 'devin'}), \
                      patch.object(realtime_session, 'RealtimeLocalAudio', Audio), \
                      patch.object(realtime_session, 'RealtimeAgent', Agent), \
                      patch.object(realtime_session, 'DeepgramEars', Ears), \
@@ -433,20 +433,20 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, 0)
             session = next(Path(directory).iterdir())
             events = [json.loads(line) for line in (session / 'events.jsonl').read_text().splitlines()]
-            failed = [e for e in events if e['type'] == 'dispatcher_config_failed']
-            self.assertEqual(failed[0]['error'], 'SPARKIE_DISPATCHER_BACKEND must be codex, codex-exec or claude')
-            self.assertNotIn('dispatcher', json.loads((session / 'run.json').read_text()))
+            failed = [e for e in events if e['type'] == 'scout_config_failed']
+            self.assertEqual(failed[0]['error'], 'SPARKIE_SCOUT_BACKEND must be codex, codex-exec or claude')
+            self.assertNotIn('scout', json.loads((session / 'run.json').read_text()))
             self.assertFalse((session / 'items.json').exists())
 
-    def test_dispatcher_is_off_unless_asked(self):
-        from sparkie.dispatcher_backends import configured_dispatcher
+    def test_scout_is_off_unless_asked(self):
+        from sparkie.scout_backends import configured_scout
         with tempfile.TemporaryDirectory() as directory:
-            self.assertIsNone(configured_dispatcher(directory, lambda *a, **k: None, {}))
-            self.assertIsNone(configured_dispatcher(directory, lambda *a, **k: None, {'SPARKIE_DISPATCHER': 'off'}))
-            for env in ({'SPARKIE_DISPATCHER': 'live'},
-                        {'SPARKIE_DISPATCHER': 'shadow', 'SPARKIE_DISPATCHER_DRAIN_SECONDS': '-1'}):
+            self.assertIsNone(configured_scout(directory, lambda *a, **k: None, {}))
+            self.assertIsNone(configured_scout(directory, lambda *a, **k: None, {'SPARKIE_SCOUT': 'off'}))
+            for env in ({'SPARKIE_SCOUT': 'live'},
+                        {'SPARKIE_SCOUT': 'shadow', 'SPARKIE_SCOUT_DRAIN_SECONDS': '-1'}):
                 with self.subTest(env=env), self.assertRaises(ValueError):
-                    configured_dispatcher(directory, lambda *a, **k: None, env)
-            dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
-                                               {'SPARKIE_DISPATCHER': 'shadow', 'SPARKIE_DISPATCHER_DRAIN_SECONDS': '2'})
-            self.assertEqual((dispatcher.mode, dispatcher.drain_seconds, dispatcher.backend.name), ('shadow', 2.0, 'codex'))
+                    configured_scout(directory, lambda *a, **k: None, env)
+            scout = configured_scout(directory, lambda *a, **k: None,
+                                               {'SPARKIE_SCOUT': 'shadow', 'SPARKIE_SCOUT_DRAIN_SECONDS': '2'})
+            self.assertEqual((scout.mode, scout.drain_seconds, scout.backend.name), ('shadow', 2.0, 'codex'))

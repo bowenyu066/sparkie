@@ -1,22 +1,22 @@
-"""Replay a meeting through the shadow dispatcher offline and measure how far it lags.
+"""Replay a meeting through the shadow scout offline and measure how far it lags.
 
 Input is either a live session's events.jsonl (final `transcript` events and
 `assistant_transcript` events, timed by elapsed_ms) or a scripted meeting: one JSON object
 per line with "at" (seconds from the start), "speaker" and "text". A speaker named
 "Sparkie" is replayed as Sparkie's own speech.
 
-Lines are fed at their original pace divided by --speed. The dispatcher sees meeting time,
+Lines are fed at their original pace divided by --speed. The scout sees meeting time,
 so its [mm:ss] stamps match the original. The summary reports call latency and the read
 lag: for each line, the wall time from its arrival until a call that covered it finished
 and moved the read cursor past it. That lag is how stale the item list is during a meeting.
 
-    python -m sparkie.dispatcher_replay eval/meetings/workshop_planning.jsonl --speed 1 --out output/replay
+    python -m sparkie.scout_replay eval/meetings/workshop_planning.jsonl --speed 1 --out output/replay
 
-With --mode work the dispatcher may also start workers. By default they are dry stand-ins that
+With --mode work the scout may also start workers. By default they are dry stand-ins that
 do nothing and answer after --dry-seconds, so a replay has no side effects; --worker claude runs
 real full-permission Claude workers in the current directory and should be chosen deliberately.
 After the last line, a work replay waits up to --task-wait seconds for workers to finish so the
-dispatcher can read their results. Only the voice starts work for direct requests, and a replay
+scout can read their results. Only the voice starts work for direct requests, and a replay
 has no live voice, so a scripted Sparkie line may carry "handoff": {"request", "title"} to stand
 in for the voice's delegate_task call at that moment.
 """
@@ -29,8 +29,8 @@ import time
 
 from dotenv import load_dotenv
 
-from .dispatcher import Dispatcher, MeetingTranscript
-from .dispatcher_backends import configured_dispatcher_backend
+from .scout import Scout, MeetingTranscript
+from .scout_backends import configured_scout_backend
 from .items import ItemList
 from .task_center import TaskCenter, TranscriptLedger
 
@@ -49,7 +49,7 @@ class DryWorker:
 
 
 class DryVoice:
-    """Stands in for Sparkie's voice in replays: says a dispatcher request word for word once the
+    """Stands in for Sparkie's voice in replays: says a scout request word for word once the
     room has been quiet for quiet_seconds, and adds it to the transcript as a Sparkie line."""
 
     def __init__(self, quiet_seconds=0.75, speak_seconds=2.0):
@@ -131,7 +131,7 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     events = []
-    dispatcher = None
+    scout = None
     log = (out / 'events.jsonl').open('w')
     started = wall()
     arrivals, read_at = {}, {}
@@ -141,11 +141,11 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
         events.append((now, kind, fields))
         log.write(json.dumps({'type': kind, 'wall_s': round(now, 3), **fields}, ensure_ascii=False) + '\n')
         log.flush()
-        if kind == 'dispatcher_call_finished':
+        if kind == 'scout_call_finished':
             for line in range(1, items.read_up_to + 1):
                 read_at.setdefault(line, now)
-        if kind == 'background_task' and dispatcher is not None:
-            dispatcher.task_changed(fields)
+        if kind == 'background_task' and scout is not None:
+            scout.task_changed(fields)
 
     items = ItemList(out, emit)
     ledger = center = None
@@ -155,17 +155,17 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
     # Stamps come from the script itself, not from when a line happened to be delivered.
     meeting_time = [0.0]
     transcript = MeetingTranscript(clock=lambda: meeting_time[0])
-    dispatcher = Dispatcher(backend, items, transcript, emit, mode=mode, tasks=center)
-    dispatcher.start()
+    scout = Scout(backend, items, transcript, emit, mode=mode, tasks=center)
+    scout.start()
     voice = voice_task = None
     last_line = [wall()]
     if mode == 'work':
         voice = DryVoice()
-        dispatcher.voice = voice
+        scout.voice = voice
 
         def say(text):
             last_line[0] = wall()
-            dispatcher.sparkie_line(text, source_id=f'voice:{len(voice.spoken)}')
+            scout.sparkie_line(text, source_id=f'voice:{len(voice.spoken)}')
 
         voice_task = asyncio.create_task(voice.run(lambda: last_line[0], wall, say))
     try:
@@ -178,11 +178,11 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
             last_line[0] = wall()
             if handoff is not None and mode == 'work':
                 # The voice hands off while it speaks, as delegate_task does in a live meeting.
-                dispatcher.handoff(handoff['request'], handoff.get('title'))
+                scout.handoff(handoff['request'], handoff.get('title'))
             if kind == 'sparkie':
-                number = dispatcher.sparkie_line(text, source_id=source_id)
+                number = scout.sparkie_line(text, source_id=source_id)
             else:
-                number = dispatcher.human_line(speaker, text, source_id=source_id)
+                number = scout.human_line(speaker, text, source_id=source_id)
             if number is not None:
                 arrivals[number] = wall() - started
                 if ledger is not None:
@@ -190,9 +190,9 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
                                    'source': 'bot' if kind == 'sparkie' else 'human', 'timestamp_ms': round(at * 1000)})
         fed = wall() - started
         if center is not None:
-            # Let the dispatcher catch up and running workers finish, so it can read their results.
+            # Let the scout catch up and running workers finish, so it can read their results.
             deadline = wall() + task_wait
-            while wall() < deadline and (not dispatcher.idle or dispatcher.pending_speech is not None
+            while wall() < deadline and (not scout.idle or scout.pending_speech is not None
                                          or voice.talking or any(
                     j['status'] in ('queued', 'running') for j in center.jobs.values())):
                 await asyncio.sleep(0.05)
@@ -200,13 +200,13 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
         if voice_task is not None:
             voice_task.cancel()
             await asyncio.gather(voice_task, return_exceptions=True)
-        await dispatcher.close(drain_seconds=drain_seconds)
+        await scout.close(drain_seconds=drain_seconds)
         if center is not None:
             await center.close()
         log.close()
-    started_calls = sum(kind == 'dispatcher_call_started' for _, kind, _ in events)
-    finished = [f for _, kind, f in events if kind == 'dispatcher_call_finished']
-    failed = [f for _, kind, f in events if kind == 'dispatcher_call_failed']
+    started_calls = sum(kind == 'scout_call_started' for _, kind, _ in events)
+    finished = [f for _, kind, f in events if kind == 'scout_call_finished']
+    failed = [f for _, kind, f in events if kind == 'scout_call_failed']
     latencies = [f['latency_ms'] / 1000 for f in finished + failed]
     lags = [read_at[n] - arrivals[n] for n in arrivals if n in read_at]
     summary = {
@@ -217,7 +217,7 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
         'failures': sorted({f['error_type'] for f in failed}),
         'actions': sum(f['actions'] for f in finished), 'applied': sum(f['applied'] for f in finished),
         'rejected': [error for f in finished for error in f['rejected']],
-        'refused': sum(kind == 'dispatcher_action_refused' for _, kind, _ in events),
+        'refused': sum(kind == 'scout_action_refused' for _, kind, _ in events),
         'lines_per_call': round(sum(f['new_to'] - f['new_from'] + 1 for f in finished) / len(finished), 2)
         if finished else None,
         'call_latency_s': {'n': len(latencies), 'p50': percentile(latencies, .5), 'p90': percentile(latencies, .9),
@@ -231,7 +231,7 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
     for key in ('call_latency_s', 'read_lag_s'):
         summary[key] = {k: v if v is None or k == 'n' else round(v, 2) for k, v in summary[key].items()}
     if center is not None:
-        workers = [{'task_id': j['task_id'], 'item': dispatcher.task_items.get(j['task_id']), 'title': j.get('artifact_title'),
+        workers = [{'task_id': j['task_id'], 'item': scout.task_items.get(j['task_id']), 'title': j.get('artifact_title'),
                     'access': j.get('access'), 'model': j.get('requested_model') or 'default', 'status': j['status'],
                     'brief': j['request'], 'result': j.get('result')}
                    for j in center.jobs.values()]
@@ -239,10 +239,10 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
                               'statuses': {s: sum(w['status'] == s for w in workers) for s in
                                            sorted({w['status'] for w in workers})}}
         (out / 'workers.json').write_text(json.dumps(workers, ensure_ascii=False, indent=2))
-        dropped = [f.get('reason') for _, kind, f in events if kind == 'dispatcher_speech_dropped']
-        summary['speech'] = {'queued': sum(kind == 'dispatcher_speech_queued' for _, kind, _ in events),
+        dropped = [f.get('reason') for _, kind, f in events if kind == 'scout_speech_dropped']
+        summary['speech'] = {'queued': sum(kind == 'scout_speech_queued' for _, kind, _ in events),
                              'spoken': len(voice.spoken), 'not_delivered': dropped,
-                             'refused': [f['error'] for _, kind, f in events if kind == 'dispatcher_action_rejected'
+                             'refused': [f['error'] for _, kind, f in events if kind == 'scout_action_rejected'
                                          and f.get('action') == 'speak']}
     summary['mode'] = mode
     (out / 'summary.json').write_text(json.dumps(summary, indent=2))
@@ -252,7 +252,7 @@ async def replay(lines, backend, out, *, speed=1.0, drain_seconds=120.0, wall=ti
 
 def main(argv=None):
     load_dotenv()
-    parser = argparse.ArgumentParser(description='Replay a meeting through the shadow dispatcher.')
+    parser = argparse.ArgumentParser(description='Replay a meeting through the shadow scout.')
     parser.add_argument('meeting', type=Path, help='events.jsonl, a session directory, or a scripted .jsonl')
     parser.add_argument('--speed', type=float, default=1.0, help='pace multiplier; 1 is real time')
     parser.add_argument('--out', type=Path, default=Path('output/replay'))
@@ -274,7 +274,7 @@ def main(argv=None):
             worker = DryWorker(args.dry_seconds / args.speed)
     lines = load_meeting(args.meeting)
     out = args.out / (time.strftime('%Y%m%dT%H%M%S') + '-' + args.meeting.stem)
-    summary = asyncio.run(replay(lines, configured_dispatcher_backend(), out, speed=args.speed,
+    summary = asyncio.run(replay(lines, configured_scout_backend(), out, speed=args.speed,
                                  drain_seconds=args.drain_seconds, mode=args.mode, worker=worker,
                                  task_wait=args.task_wait))
     print(json.dumps({'out': str(out), **summary}, indent=2))

@@ -35,7 +35,7 @@ from .providers import ProviderError
 
 STREAM_LIMIT = 16 * 2**20
 # Owner's choice (2026-12-08): GPT 6.2 Sol at medium reasoning. CODEX_MODEL / CODEX_REASONING_EFFORT
-# override; the dispatcher can still pick another model per task from CODEX_MODELS.
+# override; the scout can still pick another model per task from CODEX_MODELS.
 DEFAULT_CODEX_MODEL = 'gpt-6.2-sol'
 DEFAULT_CODEX_EFFORT = 'medium'
 CODEX_MODELS = (
