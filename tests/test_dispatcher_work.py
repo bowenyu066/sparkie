@@ -28,6 +28,7 @@ class ScriptedBackend:
 class HeldWorker:
     """Runs until the test releases it; accepts revisions like the Claude worker."""
     backend, model, max_parallel, supports_updates, supports_access, supports_model = 'held', None, None, True, True, True
+    supports_accounts = True
 
     def __init__(self):
         self.release = asyncio.Event()
@@ -35,12 +36,15 @@ class HeldWorker:
         self.revisions = []
         self.access = []
         self.models = []
+        self.accounts = []
 
     async def run_with_progress(self, request, transcript, progress, *, updates=None, initial_revision=0,
-                                access='full', model=None):
+                                access='full', model=None, accounts=False):
         self.requests.append(request)
         self.access.append(access)
         self.models.append(model)
+        self.accounts.append(accounts)
+        self.report = progress
         progress(progress='working')
         while not self.release.is_set():
             getter = asyncio.create_task(updates.get())
@@ -145,6 +149,34 @@ class WorkModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((task['model'], self.center.status(task['task_id'])['model']), ('haiku', 'haiku'))
         self.assertIsNone(self.items.get('i3')['task'])
         self.assertIn('invalid_model', [f['error'] for f in self.kinds('dispatcher_action_rejected')])
+
+    async def test_the_dispatcher_gives_accounts_only_when_it_asks_and_only_to_full_access(self):
+        self.dispatcher.human_line('Ann', 'Nobody knows when the caterer replied.')
+        self.dispatcher.sparkie_line('Shall I check the inbox?')
+        self.dispatcher.human_line('Bo', 'Yes please.')
+        self.seed(OFFER, ACCEPT)
+        await settle()
+        self.assertIn('optional "accounts": true', self.backend.requests[0].instructions)
+        await self.backend.replies.put(actions({**SPAWN, 'accounts': 'yes'}))
+        await settle()
+        self.assertIn('invalid_accounts', [f['error'] for f in self.kinds('dispatcher_action_rejected')])
+        self.assertEqual(self.worker.accounts, [])
+        self.dispatcher.human_line('Ann', 'Go ahead.')
+        await settle()
+        await self.backend.replies.put(actions({**SPAWN, 'accounts': True}))
+        await settle()
+        self.assertEqual((self.worker.access, self.worker.accounts), (['full'], [True]))
+        await settle()
+        self.assertTrue(self.items.get('i1')['task']['accounts'])  # the dispatcher can see the worker has them
+
+    async def test_a_voice_handoff_can_ask_for_accounts(self):
+        task = self.dispatcher.handoff('Check my calendar for Friday', 'Friday calendar', accounts=True)
+        await settle()
+        self.assertEqual((self.worker.requests, self.worker.accounts), (['Check my calendar for Friday'], [True]))
+        self.assertTrue(self.center.status(task['task_id'])['accounts'])
+        self.dispatcher.handoff('Look up Hall A', 'Hall A')
+        await settle()
+        self.assertEqual(self.worker.accounts, [True, False])
 
     async def test_finished_worker_is_recorded_and_wakes_the_dispatcher(self):
         await self.spawn()
@@ -895,6 +927,59 @@ class QuietModeTests(unittest.IsolatedAsyncioTestCase):
         await settle()
         self.assertEqual(self.work_errors(), ['not_requested'])
         self.assertFalse(self.dispatcher._may_need_worker('i1'))
+
+    async def test_an_interim_report_of_its_own_worker_wakes_it_and_may_be_spoken(self):
+        await self.spawn()
+        calls = len(self.backend.requests)
+        self.worker.report(progress='Claude sent an interim report', interim='About 200, not yet verified.')
+        await settle()
+        self.assertEqual(len(self.backend.requests), calls + 1, 'the dispatcher is asked what to do with it')
+        task = self.dispatcher._visible_items()[0]['task']
+        self.assertEqual((task['status'], task['interim']), ('running', 'About 200, not yet verified.'))
+        await self.backend.replies.put(actions(
+            {**SPEAK, 'kind': 'result', 'message': 'So far it looks like about 200, still being checked.'}))
+        await settle()
+        self.assertEqual(self.rejected(), [])
+        self.assertEqual(self.voice.requests[-1].kind, 'result')
+        # The same report again is not news, and the voice never announces this worker's reports itself.
+        self.worker.report(progress='Claude is searching the web')
+        await settle()
+        self.assertEqual(len(self.backend.requests), calls + 1)
+        self.assertEqual(self.center.pending_announcements(), [])
+        # Word that nothing is new wakes it again and leaves the worker's own report in place.
+        self.worker.report(interim='Nothing new since the last interim report.', interim_news=False)
+        await settle()
+        self.assertEqual(len(self.backend.requests), calls + 2)
+        task = self.dispatcher._visible_items()[0]['task']
+        self.assertEqual((task['interim'], task['interim_news']), ('About 200, not yet verified.', False))
+
+    async def test_an_interim_report_waiting_to_be_said_is_dropped_when_the_worker_says_more(self):
+        await self.spawn()
+        self.worker.report(interim='About 200, not yet verified.')
+        await settle()
+        await self.backend.replies.put(actions({**SPEAK, 'kind': 'result', 'message': 'It looks like about 200.'}))
+        await settle()
+        request = self.voice.requests[-1]
+        self.assertIsNone(request.check())
+        self.worker.report(interim='Nothing new since the last interim report.', interim_news=False)
+        await settle()
+        self.assertIn(request.check(), (None, 'wait'), 'still the latest word from the worker')
+        self.worker.report(interim='Confirmed on the venue page: 350.')
+        await settle()
+        self.assertEqual(request.check(), 'superseded')
+
+    async def test_speech_written_from_an_interim_report_is_refused_once_the_worker_finished(self):
+        await self.spawn()
+        self.worker.report(interim='About 200, not yet verified.')
+        await settle()  # the model is now deciding, with the interim report in front of it
+        self.worker.release.set()
+        await settle()
+        await self.backend.replies.put(actions({**SPEAK, 'kind': 'result', 'message': 'It looks like about 200.'}))
+        await settle()
+        self.assertEqual(self.rejected(), ['superseded'])
+        await self.backend.replies.put(actions({**SPEAK, 'kind': 'result', 'message': 'Hall A seats 200.'}))
+        await settle()
+        self.assertEqual(self.voice.requests[-1].message, 'Hall A seats 200.')
 
     async def test_a_result_of_its_own_worker_is_spoken(self):
         await self.spawn()

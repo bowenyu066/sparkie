@@ -632,15 +632,28 @@ class PreambleHoldTests(unittest.IsolatedAsyncioTestCase):
                      '好，我先给你一个大概印象，价格和天气都用口语化的方式说清楚。', '我来快速帮你看看进度，再给你一个简短的状态说明。',
                      'Okay, let me pull together a quick, clean list of everyone’s tasks.',
                      'Let me walk through the key takeaway from that guidance.', 'Let me quickly share the key takeaway.',
-                     '好的，我来简单说一下这个显著性结论，然后给出一个更稳妥的建议。'):
+                     '好的，我来简单说一下这个显著性结论，然后给出一个更稳妥的建议。',
+                     'Got it, I’ll keep this quick and focus on what’s actually known so far.',
+                     "Got it, I'll briefly share where things stand.", "Sure, I'll be brief.",
+                     'I’ll check the calendar.', 'I’m looking that up.',
+                     'Quick update while we wait: I’ll keep it brief and only share what’s actually new and relevant.',
+                     'Quick heads-up while we wait—I’ll keep this short and only mention what’s actually changed.',
+                     'Okay, let’s quickly add those up and see how close you’re getting to the budget.'):
             self.assertEqual(preamble_verdict(text, True), 'suspect', text)
         for text in ("Let's meet in Hall B.", "Let's run the pilot on Friday.", '我先说结论：周五大厅B空着。',
                      '我看大厅B不错。', 'Yes.', '可以。', "I'll send it to Bo now.", '我查了一下，周五大厅B空着。',
                      '我先查一下。周五大厅B空着。',
                      'Good question, Friday works.', '我先说结论，周五大厅B空着。', "I'm seeing a 12% increase.", 'Let me know if Friday works.', 'Let me check… Friday works.', 'Let me check... Friday works.',
-                     '马上就要下雨了。'):
+                     '马上就要下雨了。', 'Quick update: Hall B is free on Friday.', 'Quick update—Hall B is free on Friday.',
+                     'A quick note on Friday: Hall B is free.'):
             self.assertEqual(preamble_verdict(text, True), 'release', text)
         self.assertEqual(preamble_verdict('马上', False), 'suspect')
+        # While the words are still arriving, an opening that may yet turn out to narrate is not played.
+        opener = 'Got it, I’ll keep this quick and focus on what’s known.'
+        for cut in range(8, len(opener)):
+            self.assertNotEqual(preamble_verdict(opener[:cut], False), 'release', opener[:cut])
+        self.assertEqual(preamble_verdict("I'll keep the Friday slot for", False), 'release')
+        self.assertEqual(preamble_verdict("I'll be there at five", False), 'release')
         self.assertIsNone(preamble_verdict('马上就要下雨了', False), 'a filler that grows into more is undecided again')
 
     async def test_audio_whose_words_are_unknown_is_played_not_dropped(self):

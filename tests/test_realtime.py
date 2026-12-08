@@ -223,6 +223,59 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await self.agent._dispatcher_speech()
         self.assertEqual((self.sent, outcomes), ([], []))
 
+    async def test_delegate_asks_for_accounts_only_when_the_voice_says_so(self):
+        calls = []
+        class Tasks:
+            def submit(inner, request, **kwargs):
+                calls.append((request, kwargs)); return {'task_id': f't{len(calls)}', 'status': 'queued'}
+        self.agent.tasks = Tasks()
+        for n, arguments in enumerate(('{"request":"inbox","artifact_title":"Inbox","needs_accounts":true}',
+                                       '{"request":"weather","needs_accounts":false}', '{"request":"news"}')):
+            await self.agent.handle({'type': 'response.created', 'response': {'id': f'r{n}'}})
+            await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': f'r{n}',
+                                     'call_id': f'c{n}', 'name': 'delegate_task', 'arguments': arguments})
+        self.assertEqual(calls, [('inbox', {'artifact_title': 'Inbox', 'accounts': True}),
+                                 ('weather', {}), ('news', {})])
+        # A malformed flag never starts a worker without the access the voice meant.
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'rx'}})
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'rx',
+                                 'call_id': 'cx', 'name': 'delegate_task',
+                                 'arguments': '{"request":"inbox","needs_accounts":"true"}'})
+        self.assertEqual(len(calls), 3)
+        self.assertIn('invalid_arguments', self.sent[-1]['item']['output'])
+        from sparkie.realtime import TOOLS
+        schema = next(t for t in TOOLS if t['name'] == 'delegate_task')
+        self.assertEqual(schema['parameters']['properties']['needs_accounts']['type'], 'boolean')
+        self.assertNotIn('needs_accounts', schema['parameters']['required'])
+
+    async def test_an_interim_report_read_through_task_status_is_not_announced_again(self):
+        offered = []
+        class Tasks:
+            def __init__(inner):
+                inner.job = {'task_id': 't1', 'status': 'running', 'interim': 'About 200, an estimate.',
+                             'announcement': {'state': 'pending', 'attempt': 0, 'interim': True}}
+            def status(inner, task_id):
+                return dict(inner.job)
+            def pending_announcements(inner):
+                return []
+            def offer_announcements(inner, ids):
+                offered.extend(ids)
+                inner.job['announcement'] = {'state': 'offered', 'attempt': 1, 'interim': True}
+                return [{'task_id': i, 'attempt': 1} for i in ids]
+        self.agent.tasks = Tasks()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        call = {'type': 'response.function_call_arguments.done', 'response_id': 'r', 'call_id': 'c',
+                'name': 'task_status', 'arguments': '{"task_id":"t1"}'}
+        await self.agent.handle(call)
+        self.assertEqual(offered, ['t1'])
+        self.assertEqual(self.agent.pending_offers, [{'task_id': 't1', 'attempt': 1}], 'an interrupted answer defers it')
+        self.assertIn('About 200, an estimate.', self.sent[-1]['item']['output'])
+        # A final result, or a report already handed over, is left to the normal announcement.
+        await self.agent.handle({**call, 'call_id': 'c2'})
+        self.agent.tasks.job.update(status='completed', announcement={'state': 'pending', 'attempt': 1})
+        await self.agent.handle({**call, 'call_id': 'c3'})
+        self.assertEqual(offered, ['t1'])
+
     async def test_tool_returns_without_waiting_for_worker_and_continues_once(self):
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
         event = {'type': 'response.function_call_arguments.done', 'response_id': 'r', 'call_id': 'c',
@@ -425,3 +478,26 @@ class AnnouncementBatchTests(unittest.IsolatedAsyncioTestCase):
         await agent.supply_semantics()
         self.assertEqual(offered, ['t3'])
         self.assertIsNone(agent.announce_only)
+
+    async def test_an_interim_report_is_handed_to_the_voice_as_work_in_progress(self):
+        from sparkie import realtime
+        job = {'task_id': 't0', 'status': 'running', 'interim': 'About 2,000 yuan, an estimate.', 'interim_news': True,
+               'interim_reports': [{'text': 'About 2,000 yuan, an estimate.', 'offered': False, 'news': True}],
+               'announcement': {'state': 'pending', 'attempt': 0, 'interim': True}}
+        agent = realtime.RealtimeAgent.__new__(realtime.RealtimeAgent)
+        agent.recovery, agent.announce_only, agent.pending_offers, agent.output_policy = {}, None, [], None
+        agent.supplied_drafts = {}
+        sent = []
+        agent.tasks = type('Tasks', (), {
+            'pending_announcements': lambda self: [job],
+            'offer_announcements': lambda self, ids: [{'task_id': i, 'attempt': 1} for i in ids]})()
+        agent.emit = lambda *a, **k: None
+        async def send(event):
+            sent.append(event)
+        agent.send = send
+        await agent.supply_semantics()
+        text = sent[0]['item']['content'][0]['text']
+        self.assertIn('An entry whose status is running is an interim report from work still in progress', text)
+        self.assertIn('About 2,000 yuan, an estimate.', text)
+        self.assertEqual(agent.pending_offers, [{'task_id': 't0', 'attempt': 1}])
+        self.assertIn('wakes you with interim reports', json.dumps(realtime.session_config('m')))

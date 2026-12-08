@@ -154,9 +154,9 @@ async def workspace_session(args):
     worker = None
     if args.worker in ("claude", "codex", "devin"):
         if args.worker == "claude":
-            from .claude_worker import ClaudeTaskWorker
-            worker = ClaudeTaskWorker(model=os.getenv("CLAUDE_MODEL") or None,
-                                      effort=os.getenv("CLAUDE_EFFORT") or None, workspace=Path.cwd())
+            from .claude_worker import DEFAULT_TASK_EFFORT, DEFAULT_TASK_MODEL, ClaudeTaskWorker
+            worker = ClaudeTaskWorker(model=os.getenv("CLAUDE_MODEL") or DEFAULT_TASK_MODEL,
+                                      effort=os.getenv("CLAUDE_EFFORT") or DEFAULT_TASK_EFFORT, workspace=Path.cwd())
         elif args.worker == "devin":
             from .devin_acp import DevinTaskWorker
             worker = DevinTaskWorker(model=os.getenv("DEVIN_MODEL") or "swe-1-6-fast")
