@@ -6,7 +6,10 @@ import unittest
 from unittest import mock
 
 from sparkie.dispatcher import DispatchRequest, DispatcherError
-from sparkie.dispatcher_backends import (ClaudeCliBackend, CodexExecBackend, configured_dispatcher_backend)
+from sparkie.codex_worker import DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL
+from sparkie.dispatcher_backends import (ClaudeCliBackend, CodexAppServerBackend, CodexExecBackend,
+                                         configured_dispatcher_backend)
+from test_codex_worker import FakeAppServer
 
 
 def request(lines, new_from, items='[]', reason='new lines'):
@@ -271,12 +274,188 @@ class CodexBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.spawned[-1].killed)
 
 
+class CodexAppServerBackendTests(unittest.IsolatedAsyncioTestCase):
+    """One app-server and one thread for the meeting; each call is one turn."""
+
+    def make(self, turn=None, **options):
+        self.spawned = []
+        self.prompts = []
+
+        def answer(process, text, params):
+            self.prompts.append(text)
+            process.finish(f'reply {len(self.prompts)}')
+
+        async def spawn(*command, **kwargs):
+            process = FakeAppServer(turn or answer)
+            process.command, process.kwargs = command, kwargs
+            self.spawned.append(process)
+            return process
+
+        def kill(process):
+            process.killed = True
+            process.returncode = -9
+
+        return CodexAppServerBackend(executable='/bin/codex', spawn=spawn, kill=kill, **options)
+
+    def sent(self, process, method):
+        return [r['params'] for r in process.requests if r['method'] == method]
+
+    async def test_one_thread_gets_the_transcript_once_then_only_new_lines(self):
+        backend = self.make()
+        with mock.patch.dict('os.environ', {'OPENAI_API_KEY': 'voice-key'}):
+            self.assertEqual(await backend.decide(request(2, 1)), 'reply 1')
+        self.assertEqual(await backend.decide(request(4, 3)), 'reply 2')
+        self.assertEqual(len(self.spawned), 1)
+        process = self.spawned[0]
+        self.assertEqual(process.command, ('/bin/codex', 'app-server'))
+        self.assertNotIn('OPENAI_API_KEY', process.kwargs['env'])
+        self.assertIn('line 1', self.prompts[0])
+        self.assertNotIn('line 1', self.prompts[1])
+        self.assertIn('line 4', self.prompts[1])
+        [thread] = self.sent(process, 'thread/start')
+        self.assertEqual((thread['model'], thread['sandbox'], thread['approvalPolicy'], thread['ephemeral']),
+                         (DEFAULT_CODEX_MODEL, 'read-only', 'never', True))
+        self.assertTrue(thread['developerInstructions'].startswith('instructions'))
+        config = thread['config']
+        self.assertEqual(config['model_reasoning_effort'], DEFAULT_CODEX_EFFORT)
+        self.assertEqual(config['web_search'], 'disabled')
+        for key in ('features.shell_tool', 'features.unified_exec', 'features.computer_use',
+                    'features.browser_use', 'features.apps', 'features.plugins', 'features.multi_agent',
+                    'features.memories', 'mcp_servers.calendar.enabled', 'mcp_servers.computer-use.enabled'):
+            self.assertIs(config[key], False, key)
+        await backend.close()
+        self.assertTrue(process.killed)
+
+    async def test_commentary_is_not_the_reply(self):
+        def turn(process, text, params):
+            process.say('Reading the transcript.')
+            process.finish('{"actions": []}')
+        backend = self.make(turn)
+        self.assertEqual(await backend.decide(request(1, 1)), '{"actions": []}')
+
+        def commentary_only(process, text, params):
+            process.say('{"actions": []}')
+            process.finish()
+        backend = self.make(commentary_only)
+        with self.assertRaises(DispatcherError) as caught:
+            await backend.decide(request(1, 1))
+        self.assertEqual(caught.exception.args[0], 'backend_error')
+
+    async def test_a_refused_request_keeps_its_reason(self):
+        backend = self.make()
+        original = FakeAppServer.receive
+
+        def receive(process, message):
+            if message.get('method') == 'turn/start':
+                process.emit({'id': message['id'], 'error': {'code': -1, 'message': '401 Unauthorized'}})
+                return
+            original(process, message)
+        with mock.patch.object(FakeAppServer, 'receive', receive), self.assertRaises(DispatcherError) as caught:
+            await backend.decide(request(1, 1))
+        self.assertEqual(caught.exception.args[0], 'backend_login_expired')
+        self.assertTrue(self.spawned[0].killed)
+
+    async def test_a_server_that_exited_and_closed_its_output_is_not_killed_later(self):
+        backend = self.make()
+        await backend.decide(request(1, 1))
+        process = self.spawned[0]
+        process.returncode = 0
+        process.stdout.lines.put_nowait(b'')
+        await asyncio.sleep(0)
+        await backend.close()
+        self.assertFalse(process.killed)
+
+    async def test_missing_temporary_folder(self):
+        backend = self.make()
+        with mock.patch('tempfile.TemporaryDirectory', side_effect=OSError), \
+                self.assertRaises(DispatcherError) as caught:
+            await backend.decide(request(1, 1))
+        self.assertEqual(caught.exception.args[0], 'backend_unavailable')
+
+    async def test_the_group_is_killed_when_the_server_exits_but_its_output_is_still_held(self):
+        # The app-server died, but a command it started keeps the pipe open, so the turn never ends.
+        backend = self.make(lambda p, t, a: setattr(p, 'returncode', 1), timeout=0.05)
+        with self.assertRaises(DispatcherError) as caught:
+            await backend.decide(request(1, 1))
+        self.assertEqual(caught.exception.args[0], 'backend_timeout')
+        self.assertTrue(self.spawned[0].killed)
+
+    async def test_no_tool_feature_that_codex_turns_on_by_default_is_left_on(self):
+        backend = self.make()
+        await backend.decide(request(1, 1))
+        config = self.sent(self.spawned[0], 'thread/start')[0]['config']
+        for feature in ('view_image', 'sleep_tool', 'browser_use_external', 'image_generation', 'skill_search',
+                        'tool_suggest', 'goals', 'hooks', 'in_app_browser', 'in_app_local_automation'):
+            self.assertIs(config[f'features.{feature}'], False, feature)
+
+    async def test_new_instructions_start_over(self):
+        backend = self.make()
+        await backend.decide(request(1, 1))
+        await backend.decide(DispatchRequest('other mode', '1 [00:00] Ann: line 1', 1, 1, '', '[]', 'r'))
+        self.assertEqual(len(self.spawned), 2)
+        self.assertTrue(self.spawned[0].killed)
+
+    async def test_a_large_thread_starts_over(self):
+        # Sized so the first two exchanges fit and the third goes past the limit by what was sent.
+        first = len(request(1, 1).full_prompt()) + len('reply 1')
+        second = len(request(2, 2).delta_prompt(1)) + len('reply 2')
+        backend = self.make(max_session_chars=first + second - 1)
+        await backend.decide(request(1, 1))
+        await backend.decide(request(2, 2))
+        self.assertEqual(len(self.spawned), 1)
+        self.assertNotIn('Ann: line 1', self.prompts[-1])
+        await backend.decide(request(3, 3))
+        self.assertEqual(len(self.spawned), 2)
+        self.assertIn('Ann: line 1', self.prompts[-1])
+
+    async def test_failures_have_fixed_codes_and_the_next_call_starts_clean(self):
+        cases = (
+            (lambda p, t, a: p.finish(status='failed', error='boom'), {}, 'backend_error'),
+            (lambda p, t, a: p.finish(status='failed', error='401 Unauthorized', info='unauthorized'), {},
+             'backend_login_expired'),
+            (lambda p, t, a: p.finish(status='failed', error='limit', info='usageLimitExceeded'), {},
+             'backend_usage_limit'),
+            (lambda p, t, a: p.finish(status='failed', error='Usage limit exceeded, try later'), {},
+             'backend_usage_limit'),
+            (lambda p, t, a: p.finish(), {}, 'backend_error'),  # finished with no reply
+            (lambda p, t, a: None, {'timeout': 0.05}, 'backend_timeout'),
+            (lambda p, t, a: p.stdout.lines.put_nowait(b''), {}, 'backend_exited'),
+        )
+        for turn, options, code in cases:
+            with self.subTest(code=code):
+                backend = self.make(turn, **options)
+                with self.assertRaises(DispatcherError) as caught:
+                    await backend.decide(request(1, 1))
+                self.assertEqual(caught.exception.args[0], code)
+                self.assertTrue(self.spawned[0].killed)
+                self.assertIsNone(backend.server)
+
+    async def test_cancelled_call_leaves_no_half_thread(self):
+        backend = self.make(lambda p, t, a: None)
+        call = asyncio.create_task(backend.decide(request(1, 1)))
+        await asyncio.sleep(0.02)
+        call.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await call
+        self.assertTrue(self.spawned[0].killed)
+        self.assertIsNone(backend.server)
+
+    async def test_missing_cli(self):
+        backend = CodexAppServerBackend()
+        with mock.patch('shutil.which', return_value=None), self.assertRaises(DispatcherError) as caught:
+            await backend.decide(request(1, 1))
+        self.assertEqual(caught.exception.args[0], 'backend_unavailable')
+
+
 class ConfigTests(unittest.TestCase):
     def test_configured_backend(self):
         backend = configured_dispatcher_backend({})
+        self.assertIsInstance(backend, CodexAppServerBackend)
+        self.assertEqual((backend.model, backend.effort), (DEFAULT_CODEX_MODEL, DEFAULT_CODEX_EFFORT))
+        backend = configured_dispatcher_backend({'SPARKIE_DISPATCHER_BACKEND': 'claude'})
         self.assertIsInstance(backend, ClaudeCliBackend)
         self.assertIsNone(backend.model)
-        backend = configured_dispatcher_backend({'SPARKIE_DISPATCHER_BACKEND': 'codex',
+        backend = configured_dispatcher_backend({'SPARKIE_DISPATCHER_BACKEND': 'codex-exec',
                                                  'SPARKIE_DISPATCHER_MODEL': 'gpt-x',
                                                  'SPARKIE_DISPATCHER_EFFORT': 'low',
                                                  'SPARKIE_DISPATCHER_TIMEOUT': '30'})

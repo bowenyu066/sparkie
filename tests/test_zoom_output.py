@@ -638,16 +638,25 @@ class PreambleHoldTests(unittest.IsolatedAsyncioTestCase):
                      'I’ll check the calendar.', 'I’m looking that up.',
                      'Quick update while we wait: I’ll keep it brief and only share what’s actually new and relevant.',
                      'Quick heads-up while we wait—I’ll keep this short and only mention what’s actually changed.',
-                     'Okay, let’s quickly add those up and see how close you’re getting to the budget.'):
+                     'Okay, let’s quickly add those up and see how close you’re getting to the budget.',
+                     '好，这个需要先做一点文献检索，我这边先去查一下相关研究。', '我这边先看一下。', '这得先查一下最新数据。',
+                     '好的，这个涉及账户和持仓信息，我先去检查一下访问和查看的情况。',
+                     '好的，天气这种要看最新情况的信息，我这边先去查一下。'):
             self.assertEqual(preamble_verdict(text, True), 'suspect', text)
         for text in ("Let's meet in Hall B.", "Let's run the pilot on Friday.", '我先说结论：周五大厅B空着。',
                      '我看大厅B不错。', 'Yes.', '可以。', "I'll send it to Bo now.", '我查了一下，周五大厅B空着。',
                      '我先查一下。周五大厅B空着。',
                      'Good question, Friday works.', '我先说结论，周五大厅B空着。', "I'm seeing a 12% increase.", 'Let me know if Friday works.', 'Let me check… Friday works.', 'Let me check... Friday works.',
                      '马上就要下雨了。', 'Quick update: Hall B is free on Friday.', 'Quick update—Hall B is free on Friday.',
-                     'A quick note on Friday: Hall B is free.'):
+                     'A quick note on Friday: Hall B is free.', '这个需要先付定金，周五前交。', '我这边周五有空。',
+                     '周五大厅B空着，我先去订。', '这个涉及三笔交易，总共两千美元。', '因为数据要最新，我先查一下。周五可以。',
+                     '需要先做身份验证才能提现。', '我这边先前已经付过定金了。', '这个账户还剩两千美元，我先查一下明细。',
+                     '因为要核对余额，我先查一下，最晚周五必须付款。'):
             self.assertEqual(preamble_verdict(text, True), 'release', text)
         self.assertEqual(preamble_verdict('马上', False), 'suspect')
+        self.assertIsNone(preamble_verdict('这个涉及账户信息，', False), 'a reason clause waits for its sentence')
+        self.assertIsNone(preamble_verdict('这个涉及上个季度所有账户的交易和持仓信息', False))
+        self.assertEqual(preamble_verdict('这个涉及账户信息，周五前必须付清两千美元', False), 'release')
         # While the words are still arriving, an opening that may yet turn out to narrate is not played.
         opener = 'Got it, I’ll keep this quick and focus on what’s known.'
         for cut in range(8, len(opener)):

@@ -102,7 +102,7 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
         if workspace_server and (not auto_workspace or service_ready):
             linked = next(e for e in events if e['type'] == 'workspace_linked')
             query = urlencode({'workspace_id': linked['workspace_id'], 'server': workspace_server})
-            self.assertEqual(shared_urls, [f'http://127.0.0.1:5178/workspace.html?{query}'])
+            self.assertEqual(shared_urls, [f'http://127.0.0.1:5178/dashboard.html?{query}'])
             self.assertTrue(any(e['type'] == 'zoom_share_requested' for e in events))
             if auto_workspace:
                 kinds = [e['type'] for e in events]

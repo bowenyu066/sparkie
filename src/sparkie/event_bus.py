@@ -14,7 +14,8 @@ class EventBus:
         self.sequences = {}
 
     def subscribe(self, workspace_id):
-        queue = asyncio.Queue(maxsize=self.queue_limit)
+        # One slot beyond the limit is reserved for the notice that the subscription was dropped.
+        queue = asyncio.Queue(maxsize=self.queue_limit + 1)
         self.subscribers.setdefault(workspace_id, set()).add(queue)
         return queue
 
@@ -30,11 +31,12 @@ class EventBus:
                  "seq": self.sequences.get(workspace_id, 0) + 1, **event}
         self.sequences[workspace_id] = event["seq"]
         for queue in list(self.subscribers.get(workspace_id, ())):
-            try:
+            if queue.qsize() < self.queue_limit:
                 queue.put_nowait(event)
-            except asyncio.QueueFull:
-                # A client that cannot keep up loses its subscription rather than
-                # silently missing events or blocking the meeting loop.
+            else:
+                # A client that cannot keep up loses its subscription rather than blocking the
+                # meeting loop, and is told so after the events it already has, so it can reconnect.
+                queue.put_nowait({'workspace_id': workspace_id, 'type': 'subscription.dropped'})
                 self.unsubscribe(workspace_id, queue)
         return event
 

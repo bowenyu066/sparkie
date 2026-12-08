@@ -120,7 +120,7 @@ WorkspaceClient mirrors transcripts and task updates from all Realtime transport
 
 ### Zoom shares the full workspace
 
-macOS Zoom loads /workspace.html?workspace_id=<id>&server=<backend> from the running frontend at SPARKIE_WEB_PORT (default 5178). The workspace backend uses SPARKIE_WORKSPACE_SERVER (default 127.0.0.1:8790). Start backend, frontend, then Zoom. Restart services after code updates.
+macOS Zoom loads /dashboard.html?workspace_id=<id>&server=<backend> from the running frontend at SPARKIE_WEB_PORT (default 5178). The workspace backend uses SPARKIE_WORKSPACE_SERVER (default 127.0.0.1:8790). Start backend, frontend, then Zoom. Restart services after code updates.
 
 The workspace_id entry fetches the existing snapshot and subscribes to its generation without creating/resetting a meeting. Transcript, tasks, catalog, stage and fullscreen stay available. The meeting query entry and the browser embedded workspace entry remain supported. Sharing is requested only if workspace mirroring connected; zoom_share_requested means the URL was sent, not that viewers rendered it.
 
@@ -209,7 +209,7 @@ configuration, usage implications and validation are in semantic-turn-detection.
 
 The non-Zoom voice page at / embeds the existing workspace renderer in artifact-only mode. SessionController retains workspace_linked.workspace_id as workspaceId in /api/status independently of the bounded event history; it remains available after normal session end and is cleared on a new session. The page binds the iframe once per workspace, restores it on refresh, and clears the previous board while the next session connects. Voice controls and background-task cancellation/reporting remain in the parent page.
 
-/workspace.html?workspace=<id>&server=/workspace-api&embedded=1 opens an existing workspace directly, without resolving a Zoom meeting or resetting it. Completed artifacts populate the catalog without changing presentation. Embedded mode restores only the explicitly selected artifact from the snapshot. Standalone navigation retains the full workspace view. The Vite /workspace-api HTTP/WebSocket proxy targets SPARKIE_WORKSPACE_SERVER (default 127.0.0.1:8790), so LAN clients use the same origin instead of connecting to their own localhost. Snapshot refresh after WebSocket subscription catches artifacts produced during initial connection. Workspace outages do not stop voice sessions; results remain in the original task list, and the board reports its connection state.
+/dashboard.html?workspace_id=<id>&server=/workspace-api opens an existing workspace's meeting board directly, without resolving a Zoom meeting or resetting it. Completed artifacts do not change what is shown; only the explicitly presented report (artifact.present, or the snapshot's active_artifact_id on reconnect) replaces the run sheet. The Vite /workspace-api HTTP/WebSocket proxy targets SPARKIE_WORKSPACE_SERVER (default 127.0.0.1:8790), so LAN clients use the same origin instead of connecting to their own localhost. Snapshot refresh after WebSocket subscription catches artifacts produced during initial connection. Workspace outages do not stop voice sessions; results remain in the original task list, and the board reports its connection state.
 
 
 ### Realtime artifact presentation controls and generation status
@@ -301,7 +301,7 @@ real HTTP/WebSocket and refresh; no new model or Zoom acceptance was performed.
 macOS Zoom Realtime uses the same TaskCenter, artifact_title field, file/image
 materializer and Realtime presentation tools as browser voice. Once the bridge is
 ready and WorkspaceClient is connected, the session sends the V bridge command
-with the full frontend /workspace.html?workspace_id=<id>&server=<backend> URL.
+with the full frontend /dashboard.html?workspace_id=<id>&server=<backend> URL.
 This uses the running Vite frontend (SPARKIE_WEB_PORT, default 5178), using the same renderer as browser voice. The native receiver snapshots its WKWebView and
 sends 1280×720 I420 frames through the SDK external share source at up to 4 fps.
 Only one snapshot may be pending; frames for a replaced sender or shutdown are
@@ -310,13 +310,14 @@ frames. If the external source is unavailable, the existing app-window path is
 retained with a screen-capture permission check. V status 5 is
 screen_permission_missing. Linux receivers do not implement this sharing path.
 
-The workspace page follows explicit artifact.present/artifact.cleared and
-snapshot.state.active_artifact_id, never the newest artifact automatically. It
-renders Markdown without repeated metadata, shows raster images, and displays
-short names and activity for queued/running tasks. Reconnect restores the current
-selection and task names; reset clears them. Selection revisions fence late
-artifact fetches, and snapshot seq fences buffered socket events. Reduced-motion
-preferences disable the generation animation. Existing Zoom wake and interrupted
+The meeting board (dashboard.html, report rendering in src/report.js) follows
+explicit artifact.present/artifact.cleared and snapshot.state.active_artifact_id,
+never the newest artifact automatically. A presented report replaces the run sheet;
+it renders Markdown without repeated metadata and shows raster images, and a report
+taller than the view scrolls slowly by itself. Reconnect restores the current
+report; reset clears it. A version counter fences late artifact fetches, and the
+board history's seq fences buffered socket events. (The older workspace.html
+artifact page was removed on 2026-12-08.) Existing Zoom wake and interrupted
 response guards also apply to the presentation tools.
 
 Validate sharing and audio on a second participant device; local bridge tests and compilation do not establish remote visibility or audibility.
@@ -340,10 +341,13 @@ to speak is refused and logged as `dispatcher_action_refused`, so the meeting he
   and persists it. A rejected action is logged as `item_action_rejected` with a fixed reason code.
 - Calls are never cancelled for new lines. Lines that arrive during a call are read together on the
   next call. A failed call or an unsaved action leaves the read cursor where it was.
-- Backends reuse a CLI login and give the model no tools. `SPARKIE_DISPATCHER_BACKEND` is `claude`
-  (default: one persistent `claude -p` stream-json session that receives only unseen lines) or
-  `codex` (one stateless `codex exec` per call). `SPARKIE_DISPATCHER_MODEL`, `_EFFORT` and
-  `_TIMEOUT` (seconds, default 90) are optional. Exported API keys are removed from the child
+- Backends reuse a CLI login and give the model no tools. `SPARKIE_DISPATCHER_BACKEND` is `codex`
+  (default: one persistent `codex app-server` thread, read-only and with every tool, MCP server and
+  web search off, that receives only unseen lines; GPT 6.2 Sol at medium effort, like the workers),
+  `codex-exec` (one stateless `codex exec` per call) or `claude` (one persistent `claude -p`
+  stream-json session). `SPARKIE_DISPATCHER_MODEL`, `_EFFORT` and `_TIMEOUT` (seconds, default 90)
+  are optional. A Codex login or usage-limit failure is logged as `backend_login_expired` or
+  `backend_usage_limit`. Exported API keys are removed from the child
   environment.
 - On shutdown the dispatcher may read the last lines for up to `SPARKIE_DISPATCHER_DRAIN_SECONDS`
   (default 5), but only inside a seven-second shutdown budget. Its summary is written to `run.json`.

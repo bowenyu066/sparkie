@@ -18,11 +18,17 @@ from sparkie.realtime import RealtimeAgent
 class ConfigurationTests(unittest.TestCase):
     def test_default_and_explicit_backend_models(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertIsInstance(configured_task_worker(), ClaudeTaskWorker)
-            # Meeting work defaults to a fast model at medium effort, never the owner's personal settings.
-            self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('sonnet', 'medium'))
-            with patch.dict(os.environ, {'CLAUDE_MODEL': 'opus', 'CLAUDE_EFFORT': 'low'}):
-                self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('opus', 'low'))
+            # Codex by default (owner's choice, 2026-12-08): GPT 6.2 Sol at medium reasoning.
+            self.assertIsInstance(configured_task_worker(), CodexTaskWorker)
+            self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('gpt-6.2-sol', 'medium'))
+            with patch.dict(os.environ, {'CODEX_MODEL': 'gpt-6.2-astra', 'CODEX_REASONING_EFFORT': 'high'}):
+                self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('gpt-6.2-astra', 'high'))
+            with patch.dict(os.environ, {'SPARKIE_TASK_BACKEND': 'claude'}):
+                self.assertIsInstance(configured_task_worker(), ClaudeTaskWorker)
+                # A fast model at medium effort, never the owner's personal settings.
+                self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('sonnet', 'medium'))
+                with patch.dict(os.environ, {'CLAUDE_MODEL': 'opus', 'CLAUDE_EFFORT': 'low'}):
+                    self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('opus', 'low'))
             self.assertIsNone(configured_task_worker().max_parallel)
             with patch.dict(os.environ, {'SPARKIE_TASK_CONCURRENCY': '20'}):
                 self.assertEqual(configured_task_worker().max_parallel, 20)

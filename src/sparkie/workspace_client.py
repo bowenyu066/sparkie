@@ -22,6 +22,8 @@ class WorkspaceClient:
         self.on_message = None
         self._drain = None
         self._requests = {}
+        self._board = None
+        self._board_sender = None
 
     async def open(self, kind, external_id, title="", reset=False):
         try:
@@ -40,6 +42,8 @@ class WorkspaceClient:
             # Broadcasts (e.g. a browser cancel) are delivered to the optional
             # on_message hook; draining also keeps the socket from stalling.
             self._drain = asyncio.get_running_loop().create_task(self._listen())
+            self._board = asyncio.Queue(maxsize=2048)
+            self._board_sender = asyncio.get_running_loop().create_task(self._send_board())
         except Exception:
             self.enabled = False
         return self.enabled
@@ -100,6 +104,20 @@ class WorkspaceClient:
         except Exception:
             self.enabled = False
 
+    def board(self, event):
+        """Queue one dashboard event; a single sender keeps them in order. Never blocks the
+        meeting: when the workspace is gone or the queue is full the event is dropped."""
+        if self.enabled and self._board is not None:
+            try:
+                self._board.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+    async def _send_board(self):
+        while True:
+            event = await self._board.get()
+            await self.send({'type': 'board', 'event': event})
+
     async def utterance(self, text, speaker=None, source="human", is_final=True):
         await self.send({"type": "utterance", "text": text, "speaker": speaker,
                          "source": source, "is_final": is_final, "live": True})
@@ -114,9 +132,10 @@ class WorkspaceClient:
             await asyncio.sleep(.3)
 
     async def close(self):
-        if self._drain:
-            self._drain.cancel()
-            await asyncio.gather(self._drain, return_exceptions=True)
+        for task in (self._board_sender, self._drain):
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         if self.socket is not None:
             try:
                 await self.socket.close()

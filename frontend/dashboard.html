@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sparkie Meeting Board</title>
+<meta name="claude:search" content="A 1280 by 720 screen that Sparkie shares in a Zoom meeting. It shows who is talking, the words Sparkie just said as large captions on a dark column, and its background work as a run sheet of lanes on the meeting clock, plus the follow-ups people in the room own. A report Sparkie presents takes the place of the run sheet. A replay bar plays back a recorded meeting.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link id="font-link" rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/src/dashboard.css">
+</head>
+<body>
+<div id="fit">
+  <div id="stage" aria-live="polite">
+
+    <header class="top">
+      <div class="brand">Sparkie</div>
+      <div id="title" class="meeting">Meeting</div>
+      <div id="clock" class="clock num">00:00</div>
+      <ul id="people" class="people" aria-label="Participants"></ul>
+    </header>
+
+    <section class="voice" aria-label="What Sparkie said">
+      <p id="context" class="context"></p>
+      <p id="quote" class="quote"></p>
+      <p id="caption" class="caption"><span class="idle">Say “Sparkie” to ask for something. Everything it says will be written here.</span></p>
+      <ol id="earlier" class="earlier"></ol>
+    </section>
+
+    <section class="work" aria-label="Background work">
+      <div class="work-head">
+        <h2>Working on</h2>
+        <p id="counts" class="counts"></p>
+      </div>
+      <div id="focus" class="focus-slot"></div>
+      <ul id="rows" class="jobs"></ul>
+      <div class="owners">
+        <div class="group"><h3>Others are on it</h3><ul id="people-items" class="rows"></ul></div>
+        <div class="group"><h3>Nobody has this yet</h3><ul id="open-items" class="rows"></ul></div>
+      </div>
+    </section>
+
+    <section id="report" class="report" aria-label="Report on screen" hidden>
+      <div class="r-head"><p class="r-kind">Report</p><h2 id="report-title"></h2></div>
+      <div id="report-view" class="r-view"><div id="report-body" class="r-body"></div></div>
+    </section>
+
+  </div>
+</div>
+
+<nav id="player" class="player" hidden aria-label="Replay">
+  <button id="play" type="button">Play</button>
+  <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Replay position">
+  <span id="pos" class="num">00:00</span>
+  <select id="speed" aria-label="Replay speed"><option value="1">1×</option><option value="4" selected>4×</option><option value="10">10×</option></select>
+</nav>
+<script type="module" src="/src/dashboard.js"></script>
+</body>
+</html>

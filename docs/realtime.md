@@ -43,7 +43,7 @@ Workers generate content; Realtime chooses presentation through list_artifacts, 
 
 The voice page embeds the workspace board. Queued/running tasks show a short name and generation indicator, not streamed document content or a completion percentage. Markdown renders the actual file body without summary wrappers. Supported raster images are snapshotted and downloadable.
 
-macOS Zoom shares the full /workspace.html page in the native WebView. Frontend and backend must both be running. Present selects a report; hide/Back/Esc returns to the board. App-window sharing fallback needs screen-recording permission; host sharing policy also applies. Selection acknowledgement does not prove remote visibility.
+macOS Zoom shows the meeting board (/dashboard.html) in the native WebView, as Sparkie's video and, on request, as a full-size share. Frontend and backend must both be running. Present puts a report on the board in place of the run sheet; hide returns to the run sheet. App-window sharing fallback needs screen-recording permission; host sharing policy also applies. Selection acknowledgement does not prove remote visibility.
 
 ## Interruption
 

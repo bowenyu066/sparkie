@@ -10,8 +10,8 @@ function renderArtifactBoard(state) {
   const valid = typeof id === 'string' && /^ws_[a-f0-9]+$/.test(id);
   const frame = $('#artifact-board'), link = $('#artifact-open'), notice = $('#artifact-notice');
   if (valid) {
-    const url = `/workspace.html?workspace=${encodeURIComponent(id)}&server=/workspace-api`;
-    if (artifactWorkspace !== id) frame.src = `${url}&embedded=1`;
+    const url = `/dashboard.html?workspace_id=${encodeURIComponent(id)}&server=/workspace-api`;
+    if (artifactWorkspace !== id) frame.src = url;
     artifactWorkspace = id;
     link.href = url;
     frame.hidden = link.hidden = false;

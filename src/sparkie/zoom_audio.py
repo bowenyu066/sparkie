@@ -109,6 +109,8 @@ class ZoomAudioMeeting:
         return None
 
     handshake = b'cancel-v1'
+    older_handshakes = ()  # receivers built before an optional capability still connect
+    capabilities = frozenset()
 
     async def connect(self):
         while True:
@@ -121,9 +123,10 @@ class ZoomAudioMeeting:
                 await self.writer.drain()
                 # The SDK side can accept TCP before its bridge starts listening.
                 kind, payload = await self.read_packet()
-                if kind != b'H' or payload != self.handshake:
+                if kind != b'H' or (payload != self.handshake and payload not in self.older_handshakes):
                     self.failure = RuntimeError('Zoom bridge requires ' + self.handshake.decode() + '; rebuild the native receiver')
                     raise self.failure
+                self.capabilities = frozenset(payload.decode().split(','))
                 return
             except (OSError, asyncio.IncompleteReadError):
                 if self.writer:
@@ -434,7 +437,8 @@ class ZoomAudioMeeting:
 class ZoomMacAudioMeeting(ZoomAudioMeeting):
     """Same loopback bridge protocol without Docker; launches the signed macOS receiver app."""
 
-    handshake = b'cancel-v1,dual-input-v1'
+    handshake = b'cancel-v1,dual-input-v1,camera-v1'
+    older_handshakes = (b'cancel-v1,dual-input-v1',)
 
     def __init__(self, runtime, binary, *, participant_audio=True, **kwargs):
         super().__init__(runtime, **kwargs)
@@ -515,6 +519,10 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
                       5: 'screen_permission_missing'}
             self.on_event('zoom_share_state', state=states.get(data[0], data[0]))
             return True
+        if kind == b'W' and len(data) == 1:
+            states = {0: 'off', 1: 'on', 2: 'source_failed', 3: 'unmute_failed'}
+            self.on_event('zoom_camera_state', state=states.get(data[0], data[0]))
+            return True
         if kind != b'J':
             return False
         users = json.loads(data)
@@ -538,6 +546,20 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
 
     async def stop_share(self):
         await self.send_packet(b'V', b'')
+
+    @property
+    def camera_supported(self):
+        return 'camera-v1' in self.capabilities
+
+    async def camera_on(self, url):
+        """Send the page at URL as Sparkie's own video, so it stays visible while others share."""
+        if not self.camera_supported:
+            raise RuntimeError('camera_unsupported')
+        await self.send_packet(b'W', url.encode()[:2048])
+
+    async def camera_off(self):
+        if self.camera_supported:
+            await self.send_packet(b'W', b'')
 
     def speaker_name(self, speaker_id):
         return self.participant_names.get(speaker_id) or speaker_id

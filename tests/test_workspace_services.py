@@ -17,7 +17,7 @@ import sys
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         body = (b'{"ok": true}' if self.path == '/healthz'
-                else '<title>Sparkie · Workspace</title>'.encode())
+                else '<title>Sparkie Meeting Board</title>'.encode())
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.end_headers()

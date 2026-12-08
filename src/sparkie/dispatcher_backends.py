@@ -1,15 +1,19 @@
 """Backends that turn a DispatchRequest into the dispatcher model's reply text.
 
-Both reuse a local CLI login, as the task workers do, so no API key is needed:
+All reuse a local CLI login, as the task workers do, so no API key is needed:
 
+- CodexAppServerBackend (the default, "codex") keeps one `codex app-server` process with one
+  ephemeral thread, like the Claude backend keeps one session: the first call sends the whole
+  transcript, later calls only the new lines. It runs the same model as the task workers
+  (GPT 6.2 Sol at medium effort unless SPARKIE_DISPATCHER_MODEL / _EFFORT say otherwise).
 - ClaudeCliBackend keeps one `claude -p` process open in stream-json mode. The first call
   sends the whole transcript; later calls send only the lines that session has not seen,
   which keeps each call short and lets the CLI reuse its prompt cache. The process is
   restarted with the full transcript after a failure or once the session grows large.
-- CodexExecBackend runs one `codex exec` per call with the full transcript. It is slower
-  (a cold start every time) but holds no state, so it is the simple fallback.
+- CodexExecBackend ("codex-exec") runs one `codex exec` per call with the full transcript. It is
+  slower (a cold start every time) but holds no state, so it is the simple fallback.
 
-Neither backend gives the model tools. Failures raise DispatcherError with a fixed code;
+No backend gives the model tools. Failures raise DispatcherError with a fixed code;
 the dispatcher keeps its read cursor and tries again on the next wake.
 """
 import asyncio
@@ -17,20 +21,27 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import tempfile
 
+from .codex_worker import ALWAYS_OFF, CLEAN_OFF, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, AppServer, RpcError, \
+    _failure_code
 from .dispatcher import Dispatcher, DispatcherError, MeetingTranscript
 from .items import ItemList
 
 
 DEFAULT_TIMEOUT = 90.0
 # Model tools Codex would otherwise offer. The dispatcher only reads and replies.
-CODEX_DISABLED_FEATURES = ('shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'in_app_browser',
-                           'computer_use', 'image_generation', 'skill_search', 'tool_suggest')
+CODEX_DISABLED_FEATURES = ('shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'browser_use_external',
+                           'in_app_browser', 'in_app_local_automation', 'computer_use', 'image_generation',
+                           'view_image', 'sleep_tool', 'skill_search', 'tool_suggest')
 MAX_SESSION_CHARS = 400_000
 STREAM_LIMIT = 8 * 2**20
+STOP_SECONDS = 5.0
+USAGE_LIMIT = re.compile(r'usage limit|rate limit|insufficient_quota|exceeded your (current )?quota|too many requests|\b429\b', re.I)
+NO_TOOLS_NOTE = 'You have no tools for this job and must not run commands. Read each request and reply.'
 
 
 def _login_env(*keys):
@@ -162,7 +173,7 @@ class ClaudeCliBackend:
 
 
 class CodexExecBackend:
-    name = 'codex'
+    name = 'codex-exec'
 
     def __init__(self, *, model=None, effort=None, timeout=DEFAULT_TIMEOUT, executable=None,
                  spawn=asyncio.create_subprocess_exec, kill=_kill_group):
@@ -222,15 +233,185 @@ class CodexExecBackend:
         return None
 
 
-BACKENDS = {'claude': ClaudeCliBackend, 'codex': CodexExecBackend}
+class CodexAppServerBackend:
+    name = 'codex'
+
+    def __init__(self, *, model=None, effort=None, timeout=DEFAULT_TIMEOUT, executable=None,
+                 spawn=asyncio.create_subprocess_exec, kill=_kill_group, max_session_chars=MAX_SESSION_CHARS):
+        self.model = model or DEFAULT_CODEX_MODEL
+        self.effort = effort or DEFAULT_CODEX_EFFORT
+        self.timeout = timeout
+        self.executable = executable
+        self.spawn, self.kill = spawn, kill
+        self.max_session_chars = max_session_chars
+        self.instructions = None
+        self.process = self.server = self.thread = self.directory = None
+        self.seen_to = 0
+        self.sent_chars = 0
+        self.lock = asyncio.Lock()
+        self.last_usage = None
+
+    async def decide(self, request):
+        async with self.lock:
+            try:
+                reply = await asyncio.wait_for(self._decide(request), self.timeout)
+            except TimeoutError:
+                await self._stop()
+                raise DispatcherError('backend_timeout') from None
+            except DispatcherError:
+                await self._stop()
+                raise
+            except RpcError as exc:
+                await self._stop()
+                # The server refused a request (a login error, say) or went away mid-request.
+                raise DispatcherError('backend_exited' if str(exc) == 'codex_exited'
+                                      else _backend_code({'message': str(exc)})) from None
+            except (OSError, ValueError, AttributeError):
+                await self._stop()
+                raise DispatcherError('backend_exited') from None
+            except asyncio.CancelledError:
+                # A half-finished turn leaves the thread out of step; start clean next time.
+                await self._stop()
+                raise
+            self.seen_to = max(self.seen_to, request.new_to)
+            return reply
+
+    async def _decide(self, request):
+        # A new mode means new instructions, which only a new thread can take.
+        if (self.server is None or self.process.returncode is not None
+                or self.sent_chars > self.max_session_chars or request.instructions != self.instructions):
+            await self._stop()
+            await self._start(request.instructions)
+            prompt = request.full_prompt()
+        else:
+            prompt = request.delta_prompt(self.seen_to)
+        return await self._exchange(prompt)
+
+    def config(self):
+        config = {'model_reasoning_effort': self.effort, 'web_search': 'disabled', 'notify': [],
+                  **ALWAYS_OFF, **CLEAN_OFF}
+        for feature in CODEX_DISABLED_FEATURES:
+            config[f'features.{feature}'] = False
+        return config
+
+    async def _start(self, instructions):
+        executable = self.executable or shutil.which('codex')
+        if not executable:
+            raise DispatcherError('backend_unavailable')
+        try:
+            self.directory = tempfile.TemporaryDirectory(prefix='sparkie-dispatcher-')
+        except OSError:
+            raise DispatcherError('backend_unavailable') from None
+        try:
+            self.process = await self.spawn(
+                executable, 'app-server', stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, cwd=self.directory.name, start_new_session=True,
+                limit=STREAM_LIMIT, env=_login_env('OPENAI_API_KEY', 'CODEX_API_KEY'))
+        except OSError:
+            self.directory.cleanup()
+            self.directory = None
+            raise DispatcherError('backend_unavailable') from None
+        self.server = AppServer(self.process)
+        self.seen_to = 0
+        self.sent_chars = 0
+        await self.server.request('initialize', {'clientInfo': {'name': 'sparkie-dispatcher', 'version': '1'}})
+        await self.server.notify('initialized')
+        config = self.config()
+        # Every MCP server in the owner's config is switched off by name: an empty table would only merge.
+        read = await self.server.request('config/read', {'includeLayers': False, 'cwd': self.directory.name})
+        for name in ((read.get('config') or {}).get('mcp_servers') or {}):
+            config[f'mcp_servers.{name}.enabled'] = False
+        started = await self.server.request('thread/start', {
+            'model': self.model, 'cwd': self.directory.name, 'approvalPolicy': 'never', 'sandbox': 'read-only',
+            'ephemeral': True, 'developerInstructions': f'{instructions}\n\n{NO_TOOLS_NOTE}', 'config': config})
+        self.thread = (started.get('thread') or {}).get('id')
+        if not self.thread:
+            raise DispatcherError('backend_error')
+        self.instructions = instructions
+
+    async def _exchange(self, prompt):
+        started = await self.server.request('turn/start', {
+            'threadId': self.thread, 'input': [{'type': 'text', 'text': prompt}],
+            'model': self.model, 'effort': self.effort})
+        turn = (started.get('turn') or {}).get('id')
+        self.sent_chars += len(prompt)
+        final = None
+        error = None
+        while True:
+            message = await self.server.notifications.get()
+            if message is None:
+                raise DispatcherError(_backend_code(error) if error else 'backend_exited')
+            method, params = message.get('method'), message.get('params') or {}
+            if not isinstance(params, dict) or params.get('threadId') not in (None, self.thread):
+                continue
+            if params.get('turnId') not in (None, turn):
+                continue
+            item = params.get('item') if isinstance(params.get('item'), dict) else {}
+            if method == 'error':
+                error = params.get('error') if isinstance(params.get('error'), dict) else error
+            elif method == 'thread/tokenUsage/updated':
+                self.last_usage = (params.get('tokenUsage') or {}).get('total')
+            elif method == 'item/completed' and item.get('type') == 'agentMessage':
+                # Commentary ("reading the transcript") is never the decision, even if it looks like one.
+                if item.get('phase') != 'commentary':
+                    final = str(item.get('text') or '')
+            elif method == 'turn/completed':
+                finished = params.get('turn') or {}
+                if finished.get('id') not in (None, turn):
+                    continue
+                if finished.get('status') != 'completed':
+                    raise DispatcherError(_backend_code(finished.get('error') if isinstance(
+                        finished.get('error'), dict) else error))
+                if not final:
+                    raise DispatcherError('backend_error')
+                self.sent_chars += len(final)
+                return final
+
+    async def _stop(self):
+        process, server = self.process, self.server
+        self.process = self.server = self.thread = None
+        if process is not None:
+            # Kill the whole group first, before any await a cancellation could interrupt, and even when
+            # the app-server itself has exited while something it started still holds its output pipe
+            # (the group then still exists, so its id cannot belong to anyone else). Once the server is
+            # gone and its output closed, the id may have been reused, so nothing is killed.
+            if process.returncode is None or (server is not None and not server.reader.done()):
+                self.kill(process)
+            with contextlib.suppress(Exception):
+                process.stdin.close()
+        if server is not None:
+            await server.close()
+        if process is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), STOP_SECONDS)
+        if self.directory is not None:
+            self.directory.cleanup()
+            self.directory = None
+
+    async def close(self):
+        async with self.lock:
+            await self._stop()
+
+
+def _backend_code(error):
+    """backend_login_expired or backend_usage_limit when Codex says so, else backend_error."""
+    code = _failure_code(error) if error else 'codex_failed'
+    if code == 'codex_failed' and isinstance(error, dict) and USAGE_LIMIT.search(str(error.get('message') or '')):
+        code = 'codex_usage_limit'
+    return {'codex_login_expired': 'backend_login_expired',
+            'codex_usage_limit': 'backend_usage_limit'}.get(code, 'backend_error')
+
+
+BACKENDS = {'codex': CodexAppServerBackend, 'codex-exec': CodexExecBackend, 'claude': ClaudeCliBackend}
 
 
 def configured_dispatcher_backend(env=None):
-    """SPARKIE_DISPATCHER_BACKEND (claude or codex), _MODEL, _EFFORT and _TIMEOUT seconds."""
+    """SPARKIE_DISPATCHER_BACKEND (codex, the default; codex-exec; or claude), _MODEL, _EFFORT and
+    _TIMEOUT seconds."""
     env = os.environ if env is None else env
-    kind = env.get('SPARKIE_DISPATCHER_BACKEND') or 'claude'
+    kind = env.get('SPARKIE_DISPATCHER_BACKEND') or 'codex'
     if kind not in BACKENDS:
-        raise ValueError('SPARKIE_DISPATCHER_BACKEND must be claude or codex')
+        raise ValueError('SPARKIE_DISPATCHER_BACKEND must be codex, codex-exec or claude')
     timeout = float(env.get('SPARKIE_DISPATCHER_TIMEOUT') or DEFAULT_TIMEOUT)
     if timeout <= 0:
         raise ValueError('SPARKIE_DISPATCHER_TIMEOUT must be positive')

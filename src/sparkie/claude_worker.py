@@ -79,6 +79,8 @@ MAX_TIME_CHECKS = 8
 # after one, the harness tells the room itself that there is nothing to report yet.
 REPORT_GRACE_SECONDS = 20.0
 BLOCKING_TOOLS = ('Agent', 'Task')
+LOGIN_ERROR = re.compile(r'failed to authenticate|claude auth login|not logged in|run /login|invalid api key|'
+                         r'\blog ?in\b.*(expired|time limit)', re.I)
 NO_NEWS = 'No result to report yet after about {seconds} seconds. The work is still going on{doing}.'
 NO_NEWS_SINCE = 'Nothing new since the last interim report. The work is still going on{doing}.'
 MAX_INTERIM_CHARS = 600
@@ -142,6 +144,8 @@ class ClaudeTaskWorker:
     supports_access = True
     supports_accounts = True
     supports_model = True
+    model_guide = (('haiku', 'a quick fact lookup'), ('sonnet', 'ordinary research or a short draft'),
+                   ('opus', 'hard multi-step work'), ('fable', 'only the hardest work where quality matters most'))
 
     def __init__(self, model=None, effort=None, timeout=None, workspace=None, executable=None,
                  spawn=asyncio.create_subprocess_exec, kill=_kill_group, max_parallel=None,
@@ -353,6 +357,8 @@ class ClaudeTaskWorker:
                         # answers our request to keep going is still to come, even if this one failed.
                         continue
                     if event.get('is_error') or event.get('subtype') != 'success' or not isinstance(result, str):
+                        if isinstance(result, str) and LOGIN_ERROR.search(result):
+                            raise ProviderError('claude_login_expired')
                         raise ProviderError('claude_failed')
                     # Interim blocks were already reported; a turn that ended on one alone is not a result.
                     statuses = STATUS_LINE.findall(result)

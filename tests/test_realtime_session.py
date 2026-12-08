@@ -15,35 +15,53 @@ from sparkie import realtime_session
 
 
 class WorkspaceShareTests(unittest.IsolatedAsyncioTestCase):
-    async def test_share_loads_full_workspace_with_exact_id_and_backend(self):
-        workspace = SimpleNamespace(enabled=True, workspace_id='ws_123abc', server='localhost:8791')
-        meeting = SimpleNamespace(share_screen=AsyncMock())
+    async def share(self, meeting, workspace, env=None, **kwargs):
         events = []
-        with patch.dict(os.environ, {'SPARKIE_WEB_PORT': '5180'}):
-            await realtime_session.share_workspace(
-                meeting, workspace, lambda kind, **fields: events.append({'type': kind, **fields}))
-        url = urlsplit(meeting.share_screen.await_args.args[0])
-        self.assertEqual((url.scheme, url.netloc, url.path),
-                         ('http', '127.0.0.1:5180', '/workspace.html'))
-        self.assertEqual(parse_qs(url.query), {'workspace_id': ['ws_123abc'], 'server': ['localhost:8791']})
-        self.assertEqual(events[0]['type'], 'zoom_share_requested')
+        with patch.dict(os.environ, {'SPARKIE_WEB_PORT': '5180', **(env or {})}):
+            os.environ.pop('SPARKIE_MEETING_TITLE', None)
+            result = await realtime_session.share_workspace(
+                meeting, workspace, lambda kind, **fields: events.append({'type': kind, **fields}), **kwargs)
+        return result, events
+
+    async def test_board_goes_out_as_video_with_exact_id_and_backend(self):
+        workspace = SimpleNamespace(enabled=True, workspace_id='ws_123abc', server='localhost:8791')
+        meeting = SimpleNamespace(camera_supported=True, camera_on=AsyncMock(), share_screen=AsyncMock())
+        result, events = await self.share(meeting, workspace, {'SPARKIE_ZOOM_BOARD': ''})
+        url = urlsplit(meeting.camera_on.await_args.args[0])
+        self.assertEqual((url.scheme, url.netloc, url.path), ('http', '127.0.0.1:5180', '/dashboard.html'))
+        self.assertEqual(parse_qs(url.query), {'workspace_id': ['ws_123abc'], 'server': ['localhost:8791'],
+                                               'view': ['camera']})
+        self.assertEqual((result, events[0]['type']), ('camera', 'zoom_camera_requested'))
+        meeting.share_screen.assert_not_awaited()
+
+    async def test_receiver_without_camera_shares_the_board_instead(self):
+        workspace = SimpleNamespace(enabled=True, workspace_id='ws_123abc', server='localhost:8791')
+        meeting = SimpleNamespace(camera_supported=False, share_screen=AsyncMock())
+        result, events = await self.share(meeting, workspace)
+        self.assertEqual(urlsplit(meeting.share_screen.await_args.args[0]).path, '/dashboard.html')
+        self.assertEqual([e['type'] for e in events], ['zoom_camera_failed', 'zoom_share_requested'])
+        self.assertEqual(result, 'share')
+
+    async def test_share_mode_and_off_mode(self):
+        workspace = SimpleNamespace(enabled=True, workspace_id='ws_123abc', server='localhost:8790')
+        meeting = SimpleNamespace(camera_supported=True, camera_on=AsyncMock(), share_screen=AsyncMock())
+        self.assertEqual((await self.share(meeting, workspace, {'SPARKIE_ZOOM_BOARD': 'share'}))[0], 'share')
+        self.assertEqual((await self.share(meeting, workspace, {'SPARKIE_ZOOM_BOARD': 'off'}))[0], None)
+        meeting.camera_on.assert_not_awaited()
+        self.assertEqual(meeting.share_screen.await_count, 1)
 
     async def test_disabled_mirroring_does_not_share_an_empty_workspace(self):
         workspace = SimpleNamespace(enabled=False, workspace_id='ws_123abc', server='localhost:8790')
         meeting = SimpleNamespace(share_screen=AsyncMock())
-        events = []
-        await realtime_session.share_workspace(
-            meeting, workspace, lambda kind, **fields: events.append({'type': kind, **fields}))
+        _, events = await self.share(meeting, workspace)
         meeting.share_screen.assert_not_awaited()
         self.assertEqual(events[0]['reason'], 'workspace_unavailable')
 
     async def test_share_failure_does_not_fail_the_meeting(self):
         workspace = SimpleNamespace(enabled=True, workspace_id='ws_123abc', server='localhost:8790')
         meeting = SimpleNamespace(share_screen=AsyncMock(side_effect=ConnectionError))
-        events = []
-        await realtime_session.share_workspace(
-            meeting, workspace, lambda kind, **fields: events.append({'type': kind, **fields}))
-        self.assertEqual(events, [{'type': 'zoom_share_failed', 'error_type': 'ConnectionError'}])
+        result, events = await self.share(meeting, workspace, {'SPARKIE_ZOOM_BOARD': 'share'})
+        self.assertEqual((result, events), (None, [{'type': 'zoom_share_failed', 'error_type': 'ConnectionError'}]))
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
@@ -416,7 +434,7 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
             session = next(Path(directory).iterdir())
             events = [json.loads(line) for line in (session / 'events.jsonl').read_text().splitlines()]
             failed = [e for e in events if e['type'] == 'dispatcher_config_failed']
-            self.assertEqual(failed[0]['error'], 'SPARKIE_DISPATCHER_BACKEND must be claude or codex')
+            self.assertEqual(failed[0]['error'], 'SPARKIE_DISPATCHER_BACKEND must be codex, codex-exec or claude')
             self.assertNotIn('dispatcher', json.loads((session / 'run.json').read_text()))
             self.assertFalse((session / 'items.json').exists())
 
@@ -431,4 +449,4 @@ class ShadowDispatcherSessionTests(unittest.IsolatedAsyncioTestCase):
                     configured_dispatcher(directory, lambda *a, **k: None, env)
             dispatcher = configured_dispatcher(directory, lambda *a, **k: None,
                                                {'SPARKIE_DISPATCHER': 'shadow', 'SPARKIE_DISPATCHER_DRAIN_SECONDS': '2'})
-            self.assertEqual((dispatcher.mode, dispatcher.drain_seconds, dispatcher.backend.name), ('shadow', 2.0, 'claude'))
+            self.assertEqual((dispatcher.mode, dispatcher.drain_seconds, dispatcher.backend.name), ('shadow', 2.0, 'codex'))

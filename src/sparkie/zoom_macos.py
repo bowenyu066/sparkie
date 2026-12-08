@@ -72,11 +72,11 @@ def build(root):
             "CFBundleVersion": "1", "CFBundleShortVersionString": "0.1.0",
             "NSPrincipalClass": "NSApplication", "LSMinimumSystemVersion": "12.0",
             "NSMicrophoneUsageDescription": "Connect to meeting audio. This probe joins muted.",
-            "NSCameraUsageDescription": "This receive-only probe keeps video off."}
+            "NSCameraUsageDescription": "Sparkie sends its meeting board as video. It never opens the camera."}
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     # Bundle localized permission descriptions; no user-facing web UI changes.
     for locale, text in {
-        "en": '"NSMicrophoneUsageDescription" = "Connect to meeting audio. This probe joins muted.";\n"NSCameraUsageDescription" = "This receive-only probe keeps video off.";\n',
+        "en": '"NSMicrophoneUsageDescription" = "Connect to meeting audio. This probe joins muted.";\n"NSCameraUsageDescription" = "Sparkie sends its meeting board as video. It never opens the camera.";\n',
     }.items():
         resource = contents / "Resources" / f"{locale}.lproj"
         resource.mkdir(parents=True)

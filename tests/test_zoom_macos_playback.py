@@ -12,14 +12,33 @@ class MacPlaybackTests(unittest.TestCase):
     def test_workspace_snapshot_pixels_and_bounded_lifecycle(self):
         root = Path(__file__).resolve().parents[1]
         native = (root / 'native/zoom-macos/main.m').read_text()
-        method = '- (void)captureShareFrame {' + native.split('- (void)captureShareFrame {', 1)[1].split(
+        method = '- (void)sendCameraFrame {' + native.split('- (void)sendCameraFrame {', 1)[1].split(
             '// Virtual microphone callbacks', 1)[0]
         harness = r'''
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 typedef int ZoomSDKError;
-enum { ZoomSDKError_Success = 0, ZoomSDKFrameDataFormat_I420_Limited = 0 };
-static int frames;
+enum { ZoomSDKError_Success = 0, ZoomSDKFrameDataFormat_I420_Limited = 0, ZoomSDKLOCAL_DEVICE_ROTATION_ACTION_0 = 0 };
+static int frames, cameraFrames;
+@interface ZoomSDKRawDataSender : NSObject
+- (void)sendRawData:(char*)data width:(unsigned)w height:(unsigned)h dataLength:(unsigned)n rotation:(int)rotation;
+@end
+@implementation ZoomSDKRawDataSender
+- (void)sendRawData:(char*)data width:(unsigned)w height:(unsigned)h dataLength:(unsigned)n rotation:(int)rotation {
+    // A square white page fitted into a 640x480 camera frame: white in the middle, black bars.
+    if (w != 640 || h != 480 || n != w * h * 3 / 2 || rotation != 0) _Exit(20);
+    unsigned char *p = (unsigned char *)data;
+    if (p[240 * w + 320] != 235 || p[240 * w + 10] != 16) _Exit(21);
+    cameraFrames++;
+}
+@end
+@interface Camera : NSObject
+@property ZoomSDKRawDataSender *sender;
+@property BOOL sending;
+@property unsigned width, height;
+@end
+@implementation Camera
+@end
 @interface ZoomSDKShareSender : NSObject
 - (int)sendShareFrame:(char*)data width:(unsigned)w height:(unsigned)h frameLength:(unsigned)n format:(int)format;
 @end
@@ -56,11 +75,25 @@ static int frames;
 @property ZoomSDKShareSender *shareSender;
 @property View *shareView;
 @property NSMutableData *shareI420;
+@property NSMutableData *cameraI420;
+@property unsigned cameraI420Width, cameraI420Height;
 @property BOOL shareSnapshotPending;
 @property BOOL stopping;
+@property Camera *camera;
+@property BOOL cameraWanted;
+@property BOOL cameraFramed;
+@property NSTimer *cameraTimer;
+@property int statuses;
+@property BOOL shareFramed;
+@property int shareStatuses;
 - (void)captureShareFrame;
+- (void)emitCameraStatus:(int)status;
+- (void)emitShareStatus:(int)status;
+- (void)sendCameraFrame;
 @end
 @implementation Receiver
+- (void)emitCameraStatus:(int)status { if (status == 1) self.statuses++; }
+- (void)emitShareStatus:(int)status { if (status == 1) self.shareStatuses++; }
 ''' + method + r'''
 @end
 int main() {
@@ -91,6 +124,28 @@ int main() {
         [receiver.shareView complete:image];
         [receiver captureShareFrame];
         if (frames != 1 || receiver.shareView.requests != 4) return 17;
+        if (cameraFrames != 0) return 18;
+        // Camera only: the board is still snapshotted; each tick re-sends the last frame so the
+        // video never stalls, and each finished snapshot goes out at once.
+        receiver.stopping = NO;
+        receiver.shareSender = nil;
+        receiver.camera = [Camera new];
+        receiver.camera.sender = [ZoomSDKRawDataSender new];
+        receiver.camera.sending = YES;
+        receiver.camera.width = 640; receiver.camera.height = 480;
+        [receiver captureShareFrame];             // not wanted: nothing goes out, nothing is snapshotted
+        if (cameraFrames != 0 || receiver.shareView.requests != 4) return 24;
+        receiver.cameraWanted = YES;
+        [receiver captureShareFrame];             // no camera frame yet; the share's is the wrong size
+        if (cameraFrames != 0 || receiver.shareView.requests != 5 || receiver.cameraFramed) return 19;
+        [receiver.shareView complete:image];
+        if (cameraFrames != 1 || frames != 1 || receiver.statuses != 1 || !receiver.cameraFramed) return 22;
+        [receiver captureShareFrame];             // each tick re-sends the last frame
+        if (cameraFrames != 2 || receiver.shareView.requests != 6) return 25;
+        receiver.camera.sending = NO;
+        [receiver.shareView complete:image];
+        [receiver captureShareFrame];
+        if (receiver.shareView.requests != 6 || cameraFrames != 2) return 23;
     }
     return 0;
 }

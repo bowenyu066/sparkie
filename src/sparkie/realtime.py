@@ -26,20 +26,33 @@ def safe_error_code(code):
 
 
 NEEDS_ACCOUNTS = {'type': 'boolean',
-                  'description': 'True only when the request needs the user\'s own connected accounts or services, '
-                                 'such as their email, calendar, Drive files or chat. Public web research, '
-                                 'calculations, drafts and code do not; omit it for those.'}
+                  'description': 'True whenever the request touches the user\'s own computer or accounts: their '
+                                 'screen, open apps or windows, local files, their browser (open tabs, signed-in '
+                                 'pages), email, calendar, Drive or chat. That includes only checking whether you '
+                                 'can see or reach any of these. Public web research, calculations, drafts and code '
+                                 'do not; omit it for those.'}
 
 TOOLS = [
     {'type': 'function', 'name': 'list_artifacts',
      'description': 'List up to 50 recent artifacts with task IDs, titles, summaries and readiness, plus the selected artifact. Match these to the current conversation to decide whether and which report to present; never invent an ID. Call it silently: say nothing before calling it.',
      'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
     {'type': 'function', 'name': 'present_artifact',
-     'description': 'Select a ready artifact on the shared board, replacing the current selection. Use an artifact_id returned by list_artifacts. Returns server acknowledgement, not proof a viewer rendered it.',
+     'description': 'Put a ready report on your meeting board (your video tile, and the share if you are sharing), replacing the report shown now. Use an artifact_id returned by list_artifacts. Returns server acknowledgement, not proof a viewer rendered it.',
      'parameters': {'type': 'object', 'properties': {'artifact_id': {'type': 'string'}},
                     'required': ['artifact_id'], 'additionalProperties': False}},
     {'type': 'function', 'name': 'hide_artifact',
-     'description': 'Exit artifact presentation and return to the main artifact workspace/list. Keep documents and running tasks; do not stop Zoom screen sharing.',
+     'description': 'Take the report off your meeting board, so it shows the meeting itself again. Keep documents and running tasks; do not stop Zoom screen sharing.',
+     'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
+    {'type': 'function', 'name': 'share_screen',
+     'description': 'Share your meeting board in the Zoom meeting at full resolution, much sharper than your small '
+                    'video tile. The board shows the meeting and your background work, or the report present_artifact '
+                    'put on it. Use it when someone asks you to share your screen, or to put the board or a report up '
+                    'large for everyone. Returns whether Zoom started the share; if it reports an error, say in a few '
+                    'words that you could not share and why. Call it silently.',
+     'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
+    {'type': 'function', 'name': 'stop_sharing',
+     'description': 'Stop sharing your screen when someone asks you to stop sharing or wants the screen back. '
+                    'Your video tile keeps showing the board. Call it silently.',
      'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}},
     {'type': 'function', 'name': 'update_task',
      'description': 'Send the complete revised request when the user adds details or corrects an existing task. '
@@ -55,8 +68,9 @@ TOOLS = [
      'description': 'Delegate tasks needing external tools, current information, research, files, coding, actions or extended reasoning to the configured background agent. '
                     'Include the user objective and only details you clearly heard. Have the worker consult the user transcript '
                     'for other details; never add guessed alternatives or speculative ambiguity. Returns immediately. '
-                    'The worker can browse, use shell commands, read/write files and execute code. Set needs_accounts '
-                    'when the work needs the user\'s own connected accounts. '
+                    'The worker runs on the owner\'s computer: it can browse, use shell commands, read/write files, '
+                    'execute code and look at the screen; with needs_accounts it also gets the owner\'s own browser '
+                    'and connected accounts. '
                     'Call it silently: say nothing before calling it; after it returns, confirm in a few words that name '
                     'the work, without saying what you will report or when.',
      'parameters': {'type': 'object', 'properties': {
@@ -141,8 +155,10 @@ PREAMBLE_ACK = re.compile(
 # A clause that only says Sparkie is about to look, think or check, or asks the room to wait.
 PREAMBLE_NARRATION = re.compile(
     # Chinese: "let me / I'll first / I'll now ..." already announces an action, whatever the verb.
-    r'^(?:(?:让我们?|我们?(?:先|来|这就|马上|现在就|会先)|先(?:帮你|给你|帮大家|给大家|把|来))|'
-    r'我们?(?:查|看|找|算|想|确认|搜)一下|'
+    r'^(?:(?:让我们?|我们?(?:这边|这里)?(?:先(?!前|后)|来|这就|马上|现在就|会先)|先(?:帮你|给你|帮大家|给大家|把|来))|'
+    r'我们?(?:这边|这里)?(?:查|看|找|算|想|确认|搜)一下|'
+    # Chinese: "this first needs a lookup" says what Sparkie is about to do, not what it found.
+    r'(?:这个?|那个?)(?:就)?(?:需要|得|要)先(?:查|搜|确认|核实|核对|检索|做一?点?[^，,。]{0,4}?(?:检索|调研|研究|查询|搜索))|'
     # English: "let me ..." announces what Sparkie is about to do, whatever the verb ("let me know" asks the room).
     r"let me\s+(?!know\b)[a-z]+|"
     r"(?:i'm|i am)\s+(?:just\s+|now\s+)?(?:checking|looking (?:into|it up|that up)|searching|digging|researching|"
@@ -173,6 +189,17 @@ SENTENCE_OR_COLON = set('。.!?！？:：；;…—')  # a dash brings in conten
 # A narrating clause that announces the answer itself works like a colon: what follows is content.
 # "…然后给出建议" / "…and then" after a narrating clause still describes the plan, not the answer.
 PLAN_CONTINUES = re.compile(r'^(?:然后|再|接着|顺便|and then|then)', re.I)
+# A clause giving only the reason Sparkie has to go and look ("这个涉及账户信息，我先去查一下。"): with an announced
+# action closing the same sentence, the whole sentence narrates. Without one ("这个需要先付定金，周五前交。") it is content.
+REASON_CLAUSE = re.compile(r'^(?:(?:这个?|这种|这类|这些|那个?)?[^，,。]{0,8}?(?:涉及|需要|要看|得看|取决于)|因为|由于)|'
+                           r'^(?:this|that|it)\s+(?:depends on|requires|involves|needs)', re.I)
+NUMBER = re.compile(r'[0-9０-９一二三四五六七八九十两百千万亿%]')
+# How a Chinese or English announcement can begin; a clause starting otherwise is content.
+NARRATION_START = re.compile(r"^(?:我|让|先|稍|马上|等|这就|let|i'|i\s|we|okay|ok|sure)", re.I)
+
+
+def _reason(clause):
+    return bool(clause and REASON_CLAUSE.search(clause) and not NUMBER.search(clause))
 ANSWER_INTRO = re.compile(r'结论|答案|结果是|简单说|直接说|in short|short answer|bottom line|the answer', re.I)
 # Audio arrives several times faster than its words, so the hold is bounded by wall time, not audio length.
 PREAMBLE_WAIT_SECONDS = 1.2  # no verdict yet: play anyway
@@ -199,16 +226,43 @@ def preamble_verdict(text, final):
     parts = CLAUSE_SPLIT.split(rest)  # clause, delimiter, clause, ...
     clauses, ends = [part.strip() for part in parts[0::2]], parts[1::2]
     *ended, last = clauses
+
+    def closes_with_action(i):
+        """After reason clause i: 'yes' when its sentence ends by announcing an action, 'no' when it goes on to
+        content, None while that is not yet known."""
+        for j in range(i + 1, len(clauses)):
+            clause = clauses[j]
+            if j == len(clauses) - 1:  # still being spoken, or the final words
+                if PREAMBLE_NARRATION.match(clause):
+                    return 'yes'
+                if final or (clause and not NARRATION_START.match(clause)):
+                    return 'no'
+                return None
+            if PREAMBLE_NARRATION.match(clause):
+                return 'yes' if ends[j] in SENTENCE_OR_COLON else 'no'  # the announcement must close the sentence
+            if not _reason(clause) or ends[j] in SENTENCE_OR_COLON:
+                return 'no'
+        return None
+
     narrating = False  # inside a sentence that opened by narrating
     announced = False  # the previous clause announced an action
-    for clause, end in zip(ended, ends):
+    for i, (clause, end) in enumerate(zip(ended, ends)):
         if clause and announced and PLAN_CONTINUES.match(clause):
             narrating = True
         if clause:
             # A narrating clause carries through the rest of its sentence ("我先给你一个大概印象，价格用口语说清楚。");
             # a colon brings in content, so an answer after it ("我先说结论：周五可以。") plays whole.
             if not (narrating or _narrating(clause)):
-                return 'release'
+                if not (_reason(clause) and end not in SENTENCE_OR_COLON):
+                    return 'release'
+                closing = closes_with_action(i)
+                if closing is None:
+                    return None if not final else 'release'
+                if closing == 'no':
+                    return 'release'
+                narrating = True  # the reason belongs to the announced action that closes the sentence
+                announced = True
+                continue
             # Only an announced action carries on; after a bare filler ("Good question,") the next clause counts.
             narrating = narrating or bool(PREAMBLE_NARRATION.match(clause))
         announced = narrating if clause else announced
@@ -217,6 +271,8 @@ def preamble_verdict(text, final):
     if last and announced and PLAN_CONTINUES.match(last):
         narrating = True
     if last and not narrating and not _narrating(last):
+        if not final and _reason(last):
+            return 'suspect' if ended else None  # a reason still being given may end in an announcement
         if not final and PREAMBLE_HEAD.match(last):
             return 'suspect' if ended else None  # its verb is still to come
         if final or len(last) >= (6 if ended else 16):
@@ -262,7 +318,13 @@ def session_config(model, *, meeting_mode=False):
             'agent handles tools, research, files, code and longer analysis. '
             'You decide which finished artifacts to present on the shared board. '
             'You are software, not a human participant. You only know the audio, transcripts, context and tool '
-            'results supplied to this session; you cannot implicitly see cameras, screens or private meetings. '
+            'results supplied to this session; you yourself cannot see cameras or screens. '
+            'Your background worker, though, runs on the owner\'s computer with full access: it can look at the '
+            'screen, open and read pages in the owner\'s own browser, run programs and read or change files. So '
+            'when someone asks you to look at, open, check or operate something on the computer or in a browser, '
+            'delegate that request (needs_accounts true when it involves the owner\'s own browser, signed-in pages '
+            'or screen); never say you lack access. When someone tells you to ask your worker or to check whether '
+            'you can, delegate their actual request, not a question about your abilities. '
             'Do not invent a personal biography, credentials, capabilities, access or completed work. '
             'When asked to introduce yourself, answer directly as Sparkie in one or two short sentences '
             'about your meeting role and how you help; do not delegate a simple introduction. '
@@ -331,7 +393,7 @@ def session_config(model, *, meeting_mode=False):
             'Examples: when reviewing research A, show report A; if task B finishes while discussing A, keep A; '
             'when the user moves on to B, show B if it supports that discussion. If the user asks for voice only '
             'or to clear the board, use hide_artifact and respect that preference until they change it. '
-            'Requests to go back to the main page, main artifact page, workspace or artifact list mean hide_artifact. '
+            'Requests to go back to the main page, the board or the meeting view mean hide_artifact. '
             'This is a board navigation action, not a request to edit a website or delegate a background task. '
             'If the same turn requests new content too, hide the current artifact first, then delegate only the new content. '
             'If no matching report is ready, keep the current view and accurately state its availability only when '
@@ -340,6 +402,11 @@ def session_config(model, *, meeting_mode=False):
             'Never delegate a presentation-only request '
             'or regenerate a completed document just to show it. New or revised content still goes to delegate_task. '
             'Do not claim presentation succeeded when the tool reports an error or unknown outcome. '
+            'Your video tile always shows your board, but small; a presented report takes the board\'s place there '
+            'and in a share. When someone asks you to share your screen or to show something large, use share_screen '
+            '(and present_artifact first when they want a report); '
+            'when they ask you to stop sharing, use stop_sharing. Never say you are sharing unless share_screen '
+            'returned ok. '
             'Never speak more than about five short sentences in one reply: drafts, outlines and other documents go to '
             'delegate_task, and aloud you give only their gist. '
             'Answer simple requests directly. For complex reasoning, analysis, '
@@ -394,7 +461,9 @@ def session_config(model, *, meeting_mode=False):
 
 
 # Tools whose success changes something outside the conversation; a reply that ran one is never retried.
-ACTING_TOOLS = ('delegate_task', 'update_task', 'cancel_task', 'present_artifact', 'hide_artifact')
+HEARD_SHARE = 0.75  # a task result cut off after this share of its audio counts as delivered
+ACTING_TOOLS = ('delegate_task', 'update_task', 'cancel_task', 'present_artifact', 'hide_artifact',
+                'share_screen', 'stop_sharing')
 
 class RealtimeAgent:
     BARGE_IN_CONFIRM_SECONDS = .350
@@ -403,6 +472,7 @@ class RealtimeAgent:
         self.key, self.audio, self.tasks, self.emit = key, audio, tasks, emit
         self.model, self.connector = model, connector
         self.workspace = workspace
+        self.screen = None  # ScreenShare once the meeting can take a share from Sparkie
         self.ready = asyncio.Event()
         self.ws = None
         self.response_id = None
@@ -435,6 +505,7 @@ class RealtimeAgent:
         self.discarded_items = {}
         self.truncated_items = set()
         self.completed_responses = set()
+        self.whole_responses = set()  # responses the provider finished normally (status completed)
         self.started_audio_turns = set()
         self.active_audio_turn = None
         self.final_transcripts = set()
@@ -1087,7 +1158,17 @@ class RealtimeAgent:
         for item_id in list(self.held):
             if item_id in self.held:  # an item waiting behind one goes with it
                 await self._drop_hold(item_id, preamble=False)  # never played; truncated with its response
-        offers = self.pending_offers + [offer for r in affected for offer in self.response_offers.pop(r, [])]
+        # A result read out almost to the end before someone spoke was heard: talking over its last words
+        # must not queue the whole result to be read out again.
+        # Only a reply that carried exactly one result counts, so one heard result never covers another.
+        heard = {r for r in affected if r is not None and len(self.response_offers.get(r, [])) == 1
+                 and self._mostly_heard(r, outputs)}
+        heard_offers = [(o['task_id'], o['attempt']) for r in heard for o in self.response_offers[r]]
+        offers = [offer for offer in self.pending_offers  # a tool follow-up's copy of a heard result goes too
+                  if (offer['task_id'], offer['attempt']) not in heard_offers]
+        offers += [offer for r in affected for offer in self.response_offers.pop(r, []) if r not in heard]
+        if heard_offers:
+            self.emit('background_notification_heard', task_ids=[t for t, _ in heard_offers], basis='mostly_played')
         # Stop local/native output before any provider network operation.
         try:
             await self.audio.stop_speaking()
@@ -1113,6 +1194,17 @@ class RealtimeAgent:
         if self.answering is not None and self.answering.get('complete'):
             # Its provider response already completed, so no response.done will settle it.
             self._addressed_reply_cut()
+
+    def _mostly_heard(self, response_id, outputs):
+        """Whether a finished response's audio had played at least HEARD_SHARE of the way through."""
+        if response_id == self.response_id or response_id not in self.whole_responses:
+            return False  # still being generated, or cut short by the provider: its full length is unknown
+        mine = [o for o in outputs if self.item_responses.get(o.item_id) == response_id and o.generated]
+        if not mine or not all(o.finished for o in mine):
+            return False
+        total = sum(o.generated // 48 for o in mine)
+        played = sum(min(o.played_ms(), o.generated // 48) for o in mine)
+        return total > 0 and played >= HEARD_SHARE * total
 
     def remember_draft(self, item_id, played=0):
         if self.supplied_drafts.get(item_id) == self.generated_text.get(item_id, ''):
@@ -1425,6 +1517,13 @@ class RealtimeAgent:
                               if self.workspace is not None else {'ok': False, 'error': 'workspace_unavailable'})
                     self.emit('artifact_control', action=action, ok=result.get('ok', False),
                               artifact_id=result.get('active_artifact_id'), error=result.get('error'))
+                elif name in ('share_screen', 'stop_sharing'):
+                    if self.screen is None:
+                        result = {'ok': False, 'error': 'screen_share_unavailable'}
+                    elif name == 'share_screen':
+                        result = await self.screen.start()
+                    else:
+                        result = await self.screen.stop()
                 elif name == 'delegate_task':
                     extra = {'artifact_title': arguments['artifact_title']} if 'artifact_title' in arguments else {}
                     if 'needs_accounts' in arguments and type(arguments['needs_accounts']) is not bool:
@@ -1491,6 +1590,8 @@ class RealtimeAgent:
                 return
             await self._settle_holds(response_id, cancelled=response.get('status') in ('cancelled', 'failed'))
             self.completed_responses.add(response_id)
+            if response.get('status') == 'completed':
+                self.whole_responses.add(response_id)
             if (response.get('status') == 'cancelled' and response_id not in self.cancelled and
                     response_id == self.response_id):
                 due = self.turn_response_due

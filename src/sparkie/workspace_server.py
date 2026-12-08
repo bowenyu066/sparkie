@@ -4,9 +4,11 @@ Routes (MVP, localhost):
   GET /api/meetings/resolve?kind=zoom_uuid&external_id=..&title=.. -> workspace
   GET /api/workspaces/<id>   -> full workspace snapshot
   GET /api/artifacts/<id>    -> single artifact incl. content
+  GET /api/workspaces/<id>/board -> the meeting dashboard's events so far and the report on screen, with bus seq
   GET /healthz               -> {"ok": true}
   WS  /workspaces/<id>/events -> broadcast stream; clients send
-                               {"type": "utterance", "text": ..} to ingest
+                               {"type": "utterance", "text": ..} to ingest, or
+                               {"type": "board", "event": [...]} for the dashboard
 
 websockets' HTTP layer doesn't read request bodies, so all mutations go through
 the event socket. One process, in-memory bus + SQLite store. Share links/auth are
@@ -16,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -32,6 +35,55 @@ from .task_artifacts import MAX_ARTIFACT_MESSAGE_BYTES
 EVENTS_PATH = re.compile(r"^/workspaces/(ws_[0-9a-f]+)/events$")
 WORKSPACE_PATH = re.compile(r"^/api/workspaces/(ws_[0-9a-f]+)$")
 ARTIFACT_PATH = re.compile(r"^/api/artifacts/(art_[0-9a-f]+)$")
+BOARD_PATH = re.compile(r"^/api/workspaces/(ws_[0-9a-f]+)/board$")
+BOARD_EVENT_BYTES = 64_000
+BOARD_LIMIT = 20000        # history size that triggers compaction
+BOARD_RECENT_CHATTER = 400  # talk / line events kept through compaction (only the latest matter)
+
+
+def _text(value, optional=False):
+    return isinstance(value, str) or (optional and value is None)
+
+
+def board_event_ok(event):
+    """The dashboard's event shapes (src/sparkie/board.py). Anything else is dropped so one bad
+    event can never break the board for every later viewer that replays the history."""
+    if not isinstance(event, list) or len(event) < 2 or not isinstance(event[0], str):
+        return False
+    t = event[1]
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t < 10**10 or t != t:
+        return False
+    kind, rest = event[0], event[2:]
+    if kind == 'think':
+        return not rest
+    if kind == 'talk':
+        return len(rest) == 2 and _text(rest[0]) and rest[1] in (0, 1)
+    if kind == 'line':
+        return len(rest) == 2 and _text(rest[0], True) and _text(rest[1])
+    if kind == 'say':
+        return len(rest) == 2 and _text(rest[0]) and _text(rest[1])
+    if kind == 'people':
+        return (len(rest) == 1 and isinstance(rest[0], list) and all(
+            isinstance(p, dict) and _text(p.get('id')) and _text(p.get('name')) for p in rest[0]))
+    if kind in ('item', 'task'):
+        return (len(rest) == 1 and isinstance(rest[0], dict) and _text(rest[0].get('id'))
+                and _text(rest[0].get('status'), kind == 'item'))
+    return False
+
+
+def compact_board(board):
+    """Keep every event that builds lasting state (replies, items, jobs, the roster) and only the
+    recent talk / line chatter, which matters just for who is speaking and the latest quotes."""
+    chatter = [i for i, (_, e) in enumerate(board) if e[0] in ('talk', 'line')]
+    drop = set(chatter[:-BOARD_RECENT_CHATTER])
+    kept = [entry for i, entry in enumerate(board) if i not in drop]
+    if len(kept) > BOARD_LIMIT:
+        # Past the hard cap the oldest go, but the roster never does.
+        roster = next((entry for entry in reversed(kept) if entry[1][0] == 'people'), None)
+        kept = kept[-BOARD_LIMIT:]
+        if roster is not None and roster not in kept:
+            kept.insert(0, roster)
+    return kept
 
 HEADERS = Headers({"Content-Type": "application/json",
                    "Access-Control-Allow-Origin": "*"})
@@ -47,6 +99,20 @@ def _respond(status, payload):
 class WorkspaceServer:
     def __init__(self, store, bus, runtime):
         self.store, self.bus, self.runtime = store, bus, runtime
+        self.boards = {}  # workspace_id -> [(seq, event)]; dashboard history lives only in memory
+        self.boot = uuid.uuid4().hex  # a restarted server numbers events from 1 again
+
+    def board_event(self, workspace_id, event):
+        try:
+            if not board_event_ok(event) or len(json.dumps(event, ensure_ascii=False)) > BOARD_EVENT_BYTES:
+                return
+        except (TypeError, ValueError):
+            return
+        published = self.bus.publish(workspace_id, {'type': 'board.event', 'event': event})
+        board = self.boards.setdefault(workspace_id, [])
+        board.append((published['seq'], event))
+        if len(board) > BOARD_LIMIT:
+            self.boards[workspace_id] = compact_board(board)
 
     def process_request(self, connection, request):
         url = urlparse(request.path)
@@ -63,6 +129,7 @@ class WorkspaceServer:
             workspace_id = self.store.resolve_or_create(
                 kind, external, (query.get("title") or [""])[0])
             if (query.get("reset") or [None])[0] == "1":
+                self.boards.pop(workspace_id, None)
                 self.runtime.reset_workspace(workspace_id)
             return _respond(200, self.store.get_workspace(workspace_id))
         match = WORKSPACE_PATH.match(path)
@@ -71,6 +138,15 @@ class WorkspaceServer:
             if snapshot is not None:
                 snapshot['seq'] = self.bus.sequences.get(match.group(1), 0)
             return _respond(200 if snapshot else 404, snapshot or {"error": "unknown workspace"})
+        match = BOARD_PATH.match(path)
+        if match:
+            if not self.store.get_workspace(match.group(1)):
+                return _respond(404, {"error": "unknown workspace"})
+            # Read in one step with seq, so a viewer can tell which report messages are newer.
+            return _respond(200, {'generation': self.store.generation(match.group(1)), 'boot': self.boot,
+                                  'seq': self.bus.sequences.get(match.group(1), 0),
+                                  'active_artifact_id': self.store.get_state(match.group(1))['active_artifact_id'],
+                                  'events': self.boards.get(match.group(1), [])})
         match = ARTIFACT_PATH.match(path)
         if match:
             artifact = self.store.get_artifact(match.group(1))
@@ -89,8 +165,8 @@ class WorkspaceServer:
         if requested != str(generation):
             await connection.close(4409, 'workspace session changed')
             return
-        queue = self.bus.subscribe(workspace_id)
-        sender = asyncio.get_running_loop().create_task(self._send(connection, queue))
+        queues = [self.bus.subscribe(workspace_id)]
+        sender = asyncio.get_running_loop().create_task(self._send(connection, workspace_id, queues))
         try:
             async for raw in connection:
                 try:
@@ -128,14 +204,21 @@ class WorkspaceServer:
                     self.runtime.cancel_task(workspace_id, message["task_id"])
                 elif kind == "task_update":
                     self.runtime.mirror_task(workspace_id, message)
+                elif kind == "board":
+                    self.board_event(workspace_id, message.get('event'))
         finally:
             sender.cancel()
-            self.bus.unsubscribe(workspace_id, queue)
+            self.bus.unsubscribe(workspace_id, queues[0])
 
-    async def _send(self, connection, queue):
+    async def _send(self, connection, workspace_id, queues):
         try:
             while True:
-                await connection.send(json.dumps(await queue.get(), ensure_ascii=False))
+                event = await queues[0].get()
+                await connection.send(json.dumps(event, ensure_ascii=False))
+                if event.get('type') == 'subscription.dropped':
+                    # The client missed events. It is told (the board reconnects and refetches)
+                    # and keeps receiving from here on, so a meeting client never goes deaf.
+                    queues[0] = self.bus.subscribe(workspace_id)
         except asyncio.CancelledError:
             pass
 
@@ -161,7 +244,9 @@ async def workspace_session(args):
             from .devin_acp import DevinTaskWorker
             worker = DevinTaskWorker(model=os.getenv("DEVIN_MODEL") or "swe-1-6-fast")
         else:
-            worker = CodexTaskWorker(model=os.getenv("SPARKIE_CODEX_MODEL") or "gpt-5.6-terra",
+            from .codex_worker import DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL
+            worker = CodexTaskWorker(model=os.getenv("CODEX_MODEL") or DEFAULT_CODEX_MODEL,
+                                     effort=os.getenv("CODEX_REASONING_EFFORT") or DEFAULT_CODEX_EFFORT,
                                      workspace=Path.cwd())
         async def task_worker(instruction, transcript):
             from .task_artifacts import materialize_result

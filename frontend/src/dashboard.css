@@ -1,0 +1,172 @@
+/* VOICE work: a screen the whole meeting reads from a Zoom share at a glance
+   IDEA a TV control room: subtitles on the program monitor, the run sheet beside it
+   PICTURE the job with the latest news, large: its own timeline strip and full result; other jobs as one-line rows
+   COLOUR caption column near-black #141414, board white, ink #1b1b1b, hairlines #e2e2dd, one accent #d9481f (running, Sparkie), failure #b42318
+   TYPE Schibsted Grotesk (a newsroom face) 400/500/600 only, tabular figures for times; ?font= swaps it to compare
+   LAYOUT fixed 1280x720 stage scaled to fit: dark top bar and caption column, white run sheet right, owners at its foot */
+:root{color-scheme:light;--dark:#141414;--dark-2:#1f1f1f;--on-dark:#f2f2ee;--dim:#9b9b95;--ink:#1b1b1b;--soft:#55554f;--mute:#85857e;
+  --line:#e2e2dd;--accent:#d9481f;--done:#bdbdb6;--bad:#b42318;
+  --font:"Schibsted Grotesk","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:#0a0a0a;color:var(--ink);font:16px/1.5 var(--font);overflow:hidden}
+.num{font-variant-numeric:tabular-nums}
+ul,ol{list-style:none;margin:0;padding:0}
+h2,h3,p{margin:0}
+
+#fit{position:absolute;inset:0;overflow:hidden}
+#stage{position:absolute;left:50%;top:50%;width:1280px;height:720px;background:var(--dark);overflow:hidden;
+  display:grid;grid-template-columns:448px 1fr;grid-template-rows:64px 1fr}
+
+/* top bar */
+.top{grid-column:1/-1;display:flex;align-items:center;gap:24px;padding:0 28px;color:var(--on-dark);border-bottom:1px solid #2a2a2a}
+.brand{font-size:20px;font-weight:600;letter-spacing:-.01em}
+.meeting{font-size:16px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.clock{font-size:16px;color:var(--dim)}
+.people{margin-left:auto;display:flex;gap:22px;height:100%}
+.people li{display:flex;align-items:center;font-size:16px;color:var(--dim);white-space:nowrap;border-bottom:2px solid transparent;margin-bottom:-1px}
+.people li.talk{color:var(--on-dark);border-bottom-color:var(--on-dark)}
+.people li.me.talk{color:var(--accent);border-bottom-color:var(--accent)}
+
+/* caption column */
+.voice{padding:24px 32px 24px 28px;color:var(--on-dark);display:flex;flex-direction:column;gap:12px}
+.context{font-size:15px;color:var(--dim)}
+.context b{font-weight:500;color:var(--on-dark)}
+.voice[data-mode=speak] .context b{color:var(--accent)}
+.quote{font-size:16px;line-height:1.45;color:var(--dim);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.caption{font-size:30px;line-height:1.38;letter-spacing:-.01em;display:-webkit-box;-webkit-line-clamp:9;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-line}
+.caption.long{font-size:24px;-webkit-line-clamp:11}
+.caption.longer{font-size:21px;-webkit-line-clamp:13}
+.caption.stale{color:#5c5c57}
+.caption .rest{color:#5c5c57}
+.caption .idle{color:var(--dim);font-size:24px}
+.earlier{margin-top:auto;display:grid;gap:12px;padding-top:16px;border-top:1px solid #2f2f2c}
+.earlier li{display:grid;grid-template-columns:84px 1fr;gap:12px;font-size:15px;line-height:1.45;color:var(--dim)}
+.earlier time{color:#6f6f69}
+.earlier p{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+
+/* work column */
+.work{background:#fff;display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;overflow:hidden}
+.work-head{display:flex;align-items:baseline;gap:16px;padding:20px 28px 10px}
+.work-head h2{font-size:24px;font-weight:600;letter-spacing:-.015em}
+.counts{font-size:15px;color:var(--mute)}
+.counts b{font-weight:600;color:var(--accent)}
+
+.focus-slot{padding:0 28px;overflow:hidden}
+.focus{display:flex;flex-direction:column;gap:8px;height:100%;padding:14px 0 16px;border-top:2px solid var(--ink)}
+.f-head{display:flex;align-items:baseline;gap:16px}
+.f-head h3{font-size:22px;font-weight:600;line-height:1.25;letter-spacing:-.01em;flex:1}
+.f-time{font-size:22px;font-weight:600;color:var(--accent);white-space:nowrap}
+.is-done .f-time{color:var(--mute);font-weight:400;font-size:16px}
+.f-meta{font-size:15px;color:var(--mute)}
+.noticed{color:var(--accent);font-weight:500}
+.st{color:var(--ink)}
+.st.failed,.st.cancelled{color:var(--bad)}
+.strip{position:relative;height:8px;margin:6px 0 4px;background:#efefea;border-radius:2px}
+.fill{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--accent)}
+.is-done .fill{background:var(--done)}
+.tick{position:absolute;top:-5px;width:2px;height:18px;margin-left:-1px;background:var(--ink)}
+.f-text{font-size:17px;line-height:1.5;color:var(--soft);display:-webkit-box;-webkit-line-clamp:7;-webkit-box-orient:vertical;overflow:hidden}
+.f-text b{font-weight:600;color:var(--ink);margin-right:8px}
+.empty{padding:24px 0;font-size:18px;line-height:1.5;color:var(--mute);max-width:560px}
+
+.jobs{padding:0 28px 12px}
+.jobs li{display:grid;grid-template-columns:minmax(0,1fr) 170px 140px 64px;gap:14px;align-items:baseline;padding:9px 0;border-top:1px solid var(--line);font-size:15px;color:var(--mute);white-space:nowrap}
+.r-title{font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+.r-who,.r-st{overflow:hidden;text-overflow:ellipsis}
+.r-time{text-align:right}
+.jobs li.live .r-st,.jobs li.live .r-time{color:var(--accent);font-weight:500}
+.jobs li.older{display:block;color:var(--mute);font-size:14px}
+
+.owners{display:grid;grid-template-columns:3fr 2fr;gap:28px;padding:14px 28px 18px;border-top:1px solid var(--line)}
+.group h3{font-size:15px;font-weight:600;margin-bottom:6px}
+.rows li{padding:7px 0;border-top:1px solid var(--line);font-size:14px;line-height:1.4;color:var(--soft)}
+.rows p{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.rows li:first-child{border-top:0}
+.rows b{font-weight:600;color:var(--ink);margin-right:6px}
+.rows .hint{color:var(--accent)}
+.rows .none{color:var(--mute)}
+
+/* camera view (?view=camera): the board as Sparkie's video. A tile is small and Zoom may send it
+   at 640x360, so only what reads at half size stays: the reply, the current job, two more rows */
+.camera #stage{grid-template-columns:560px 1fr;grid-template-rows:72px 1fr}
+.camera .brand{font-size:28px}
+.camera .clock{font-size:26px;color:var(--on-dark)}
+.camera .meeting,.camera .people,.camera .earlier,.camera .owners,.camera .jobs li.older{display:none}
+.camera .voice{padding:28px 32px 28px 30px;gap:14px}
+.camera .context{font-size:24px}
+.camera .quote{font-size:24px}
+.camera .caption{font-size:40px;line-height:1.3;-webkit-line-clamp:9}
+.camera .caption.long{font-size:34px;-webkit-line-clamp:11}
+.camera .caption.longer{font-size:30px;-webkit-line-clamp:12}
+.camera .caption .idle{font-size:34px}
+.camera .work{grid-template-rows:auto minmax(0,1fr) auto}
+.camera .work-head{padding:24px 32px 12px}
+.camera .work-head h2{font-size:34px}
+.camera .counts{font-size:24px}
+.camera .focus-slot{padding:0 32px}
+.camera .focus{gap:10px}
+.camera .f-head h3{font-size:34px;line-height:1.2}
+.camera .f-time{font-size:34px}
+.camera .is-done .f-time{font-size:26px}
+.camera .f-meta{font-size:24px}
+.camera .strip{height:12px}
+.camera .tick{height:24px;top:-6px;width:3px}
+.camera .f-text{font-size:26px;line-height:1.4;-webkit-line-clamp:7}
+.camera .empty{font-size:30px;line-height:1.4}
+.camera .jobs{padding:0 32px 20px}
+.camera .jobs li{grid-template-columns:minmax(0,1fr) 120px;font-size:24px;padding:12px 0}
+.camera .r-who,.camera .r-st{display:none}
+
+/* replay bar, outside the shared stage */
+.player{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:min(720px,calc(100% - 32px));
+  padding:8px 12px;border:1px solid #d6d6d0;border-radius:6px;background:#fff;font:15px/1 var(--font);color:var(--ink)}
+.player[hidden]{display:none}
+.player button{min-width:64px;height:34px;border:1px solid var(--ink);border-radius:4px;background:var(--ink);color:#fff;font:500 15px/1 var(--font);cursor:pointer}
+.player button:hover{background:#333}
+.player :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.player input{flex:1;accent-color:var(--accent)}
+.player select{font:inherit;border:1px solid #d6d6d0;border-radius:4px;padding:5px 6px;background:#fff;color:var(--ink)}
+
+/* a presented report takes the run sheet's place; captions stay beside it */
+.reporting .work{display:none}
+.report{grid-column:2;grid-row:2;background:#fff;display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden}
+.report[hidden]{display:none}
+.r-head{padding:20px 40px 14px;border-bottom:2px solid var(--ink);margin:0 0 0}
+.r-kind{font-size:14px;font-weight:500;color:var(--accent);letter-spacing:.02em}
+.r-head h2{font-size:28px;font-weight:600;line-height:1.2;letter-spacing:-.015em;margin-top:2px}
+.r-view{overflow:hidden;position:relative;padding:0 40px}
+.r-view::after{content:"";position:absolute;left:0;right:0;bottom:0;height:36px;background:linear-gradient(#fff0,#fff);pointer-events:none}
+.r-view::before{content:"";position:absolute;left:0;right:0;top:0;height:16px;background:linear-gradient(#fff,#fff0);pointer-events:none;z-index:1}
+.r-body{padding:18px 0 48px;font-size:19px;line-height:1.55;will-change:transform}
+.r-body .md>*+*{margin-top:12px}
+.r-body h1,.r-body h2,.r-body h3,.r-body h4{font-weight:600;letter-spacing:-.01em;line-height:1.25;margin:22px 0 4px}
+.r-body h1{font-size:28px}.r-body h2{font-size:25px}.r-body h3{font-size:22px}.r-body h4{font-size:20px}
+.r-body .md>:first-child{margin-top:0}
+.r-body p,.r-body li{max-width:62em}
+.r-body ul,.r-body ol{padding-left:1.3em}
+.r-body ul{list-style:disc}.r-body ol{list-style:decimal}
+.r-body li+li{margin-top:4px}
+.r-body strong{font-weight:600}
+.r-body a{color:var(--ink);text-decoration-color:var(--line)}
+.r-body code{font:16px/1.4 ui-monospace,Menlo,monospace;background:#f3f3ef;padding:1px 5px;border-radius:3px}
+.r-body pre{background:#f3f3ef;padding:14px 16px;border-radius:4px;overflow:hidden}
+.r-body pre code{background:none;padding:0;white-space:pre-wrap}
+.r-body blockquote{margin:0;padding-left:16px;border-left:3px solid var(--line);color:var(--soft)}
+.r-body table{border-collapse:collapse;font-size:17px}
+.r-body th,.r-body td{text-align:left;padding:7px 18px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.r-body th{font-weight:600;border-bottom:2px solid var(--ink)}
+.r-body hr{border:0;border-top:1px solid var(--line);margin:20px 0}
+.r-body img{max-width:100%;max-height:520px;display:block}
+.r-body iframe{width:100%;height:540px;border:0;background:#fff}
+.r-body .stage-caption,.r-body .stage-note{font-size:15px;color:var(--mute);margin-top:8px}
+.r-body .stage-json{font:15px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap}
+.camera .r-head{padding:22px 32px 14px}
+.camera .r-kind{font-size:20px}
+.camera .r-head h2{font-size:36px}
+.camera .r-view{padding:0 32px}
+.camera .r-body{font-size:26px;line-height:1.45}
+.camera.reporting #stage{grid-template-columns:460px 1fr}
+.camera .r-body table{font-size:22px}
+.camera .r-body h1{font-size:34px}.camera .r-body h2{font-size:31px}.camera .r-body h3{font-size:28px}
+.camera .r-body table{font-size:22px}

@@ -438,14 +438,34 @@ class ZoomMacVoiceTests(unittest.IsolatedAsyncioTestCase):
         async def send(kind, data=b''):
             sent.append((kind, data))
         self.meeting.send_packet = send
-        await self.meeting.share_screen('http://127.0.0.1:5178/workspace.html?workspace_id=ws_x')
+        await self.meeting.share_screen('http://127.0.0.1:5178/dashboard.html?workspace_id=ws_x')
         await self.meeting.stop_share()
-        self.assertEqual(sent, [(b'V', b'http://127.0.0.1:5178/workspace.html?workspace_id=ws_x'), (b'V', b'')])
+        self.assertEqual(sent, [(b'V', b'http://127.0.0.1:5178/dashboard.html?workspace_id=ws_x'), (b'V', b'')])
         self.meeting.on_event = lambda kind, **kw: sent.append((kind, kw))
         self.assertTrue(self.meeting.handle_metadata(b'V', b'\x01'))
         self.assertTrue(self.meeting.handle_metadata(b'V', b'\x02'))
         self.assertEqual(sent[-2:], [('zoom_share_state', {'state': 'sharing'}),
                                     ('zoom_share_state', {'state': 'blocked'})])
+
+    async def test_camera_packet_only_goes_to_a_receiver_that_announced_it(self):
+        sent = []
+        async def send(kind, data=b''):
+            sent.append((kind, data))
+        self.meeting.send_packet = send
+        self.meeting.capabilities = frozenset({'cancel-v1'})
+        with self.assertRaises(RuntimeError):
+            await self.meeting.camera_on('http://127.0.0.1:5178/dashboard.html')
+        await self.meeting.camera_off()
+        self.assertEqual(sent, [])
+        self.meeting.capabilities = frozenset({'cancel-v1', 'camera-v1'})
+        await self.meeting.camera_on('http://127.0.0.1:5178/dashboard.html')
+        await self.meeting.camera_off()
+        self.assertEqual(sent, [(b'W', b'http://127.0.0.1:5178/dashboard.html'), (b'W', b'')])
+        self.meeting.on_event = lambda kind, **kw: sent.append((kind, kw))
+        self.assertTrue(self.meeting.handle_metadata(b'W', b'\x01'))
+        self.assertTrue(self.meeting.handle_metadata(b'W', b'\x02'))
+        self.assertEqual(sent[-2:], [('zoom_camera_state', {'state': 'on'}),
+                                    ('zoom_camera_state', {'state': 'source_failed'})])
 
     async def test_missing_binary_explains_build_step(self):
         meeting = ZoomMacAudioMeeting(Path(self.temp.name) / 'x', Path(self.temp.name) / 'missing')

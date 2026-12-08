@@ -56,8 +56,11 @@ MAX_SPEECH = 400
 SPEECH_GAP_SECONDS = 20.0     # at least this long between two things the dispatcher says unprompted
 SPEECH_EXPIRY_SECONDS = 60.0  # a request that finds no quiet moment by then is dropped
 ACTIVE_TASK = ('queued', 'running')
-# Claude CLI aliases the dispatcher may pick per worker (owner's choice: the dispatcher decides).
-WORKER_MODELS = ('haiku', 'sonnet', 'opus', 'fable')
+# Models the dispatcher may pick per worker (owner's choice: the dispatcher decides). A worker lists
+# its own as model_guide, (name, when to pick it) pairs; these Claude CLI aliases are the fallback.
+CLAUDE_MODEL_GUIDE = (('haiku', 'a quick fact lookup'), ('sonnet', 'ordinary research or a short draft'),
+                      ('opus', 'hard multi-step work'), ('fable', 'only the hardest work where quality matters most'))
+WORKER_MODELS = tuple(name for name, _ in CLAUDE_MODEL_GUIDE)
 FINISHED_TASK = ('completed', 'failed', 'cancelled')
 
 INSTRUCTIONS = """You are the background dispatcher of Sparkie, an AI teammate that takes part in a live
@@ -112,7 +115,9 @@ WORK_MODE = """Current mode: work. You can also start background workers and ask
 A worker is a capable agent. It cannot hear the meeting; it only gets your brief and a copy of the
 transcript. For an item someone asked Sparkie to do, or one where Sparkie offered and the room
 accepted, the worker has full tools: web research, files and code; add "accounts": true only when
-the work needs the owner's own connected accounts (their mail, calendar, Drive files or chat).
+the work needs the owner's own connected accounts (their mail, calendar, Drive files or chat) or
+their own browser (pages they have open or are signed in to) or screen. The worker runs on the
+owner's computer, so it can look at and operate what is there.
 For any other item it has research access only: it can read, search the web and write files in its
 own task folder, but it cannot run commands or use integrations.
 - Requests addressed to Sparkie (origin "asked") are started by Sparkie's voice, never by you: it
@@ -121,9 +126,7 @@ own task folder, but it cannot run commands or use integrations.
 {start_rule}
 - Write a self-contained brief: the goal, the facts from the meeting it needs, constraints, and what
   to return. The title is a few words naming the deliverable.
-- Choose the worker's model to fit the job: "haiku" for a quick fact lookup, "sonnet" for ordinary
-  research or a short draft, "opus" for hard multi-step work, "fable" only for the hardest work where
-  quality matters most. Omit "model" to use the default.
+- Choose the worker's model to fit the job: {model_rule}. Omit "model" to use the default.
 - An item has at most one worker. When the request changes while its worker runs, send the complete
   revised brief with message_worker. When the room no longer wants it, use cancel_worker and close or
   update the item. Each item shows its worker under "task"; you are woken when a worker finishes.
@@ -151,7 +154,7 @@ own task folder, but it cannot run commands or use integrations.
 
 WORK_ACTION_FORMATS = """
 {"action": "spawn_worker", "item": "<item id>", "title": "<short deliverable name>", "brief": "<self-contained brief>",
- optional "model": "haiku" | "sonnet" | "opus" | "fable", optional "accounts": true}
+ optional "model": {model_names}, optional "accounts": true}
 {"action": "message_worker", "item": "<item id>", "message": "<complete revised brief>"}
 {"action": "cancel_worker", "item": "<item id>"}
 {"action": "speak", "item": "<item id>", "kind": {speech_kinds}, "message": "<what Sparkie should tell the room>"}"""
@@ -179,13 +182,15 @@ QUIET_SPEAK = """- Use speak only for two things: the result or interim report o
   silence is the default."""
 
 
-def instructions_for(mode, initiative='limited'):
+def instructions_for(mode, initiative='limited', models=CLAUDE_MODEL_GUIDE):
     work = mode == 'work'
     kinds = INITIATIVE_SPEECH[initiative]
     start = {'quiet': QUIET_START, 'limited': LIMITED_START, 'full': PROACTIVE_START}[initiative]
     speak = {'quiet': QUIET_SPEAK, 'limited': LIMITED_SPEAK, 'full': PROACTIVE_SPEAK}[initiative]
-    work_mode = WORK_MODE.replace('{start_rule}', start).replace('{speak_rule}', speak)
-    formats = WORK_ACTION_FORMATS.replace('{speech_kinds}', ' | '.join(f'"{k}"' for k in kinds))
+    work_mode = WORK_MODE.replace('{start_rule}', start).replace('{speak_rule}', speak).replace(
+        '{model_rule}', ', '.join(f'"{name}" for {when}' for name, when in models))
+    formats = WORK_ACTION_FORMATS.replace('{speech_kinds}', ' | '.join(f'"{k}"' for k in kinds)).replace(
+        '{model_names}', ' | '.join(f'"{name}"' for name, _ in models))
     note = alias_note()
     return INSTRUCTIONS.replace('{mode}', work_mode if work else SHADOW_MODE).replace(
         '{work_actions}', formats if work else '') + ('\n' + note.strip() if note else '')
@@ -342,7 +347,8 @@ class Dispatcher:
         self.backend, self.items, self.transcript, self.emit = backend, items, transcript, emit
         self.mode, self.tasks, self.clock = mode, tasks, clock
         self.initiative = initiative
-        self.instructions = instructions_for(mode, initiative)
+        self.models = tuple(getattr(getattr(tasks, 'worker', None), 'model_guide', None) or CLAUDE_MODEL_GUIDE)
+        self.instructions = instructions_for(mode, initiative, self.models)
         self.last_offer_at = None
         self.task_items = {}   # task id -> item id, for every worker this dispatcher started
         self.item_tasks = {}   # item id -> task id of its current worker
@@ -593,7 +599,7 @@ class Dispatcher:
                 brief = _text(action.get('brief'), MAX_BRIEF, 'brief', single_line=False)
                 title = _text(action.get('title'), MAX_TITLE, 'title')
                 model = action.get('model')
-                if 'model' in action and model not in WORKER_MODELS:
+                if 'model' in action and model not in {name for name, _ in self.models}:
                     raise ItemError('invalid_model')  # omit the key for the default, never null
                 access = self._access(item)
                 if self.initiative != 'full' and item['origin'] != 'asked' and not self._requested(item):
@@ -746,7 +752,7 @@ class Dispatcher:
                 extra['artifact'] = {'type': None, 'title': artifact_title,
                                      'source_path': job['artifact'].get('source_path')}
         elif job.get('status') == 'failed':
-            extra['error'] = job.get('error_type')
+            extra['error'] = job.get('error') or job.get('error_type')
         self._link(item_id, task_id, task_id=task_id, status=job.get('status', 'queued'), title=artifact_title,
                    brief=job.get('request', request), revision=job.get('revision', 0), access='full',
                    started_by='voice', started_at_line=upto, **extra)
@@ -1017,7 +1023,7 @@ class Dispatcher:
                     # The declared document was not published; the item should not close as if it were.
                     fields['artifact_error'] = str(job['artifact_error'])[:80]
             elif status == 'failed':
-                fields['error'] = job.get('error_type')
+                fields['error'] = job.get('error') or job.get('error_type')
             self._link(item_id, task_id, **fields)
             if current and status in FINISHED_TASK and not self.closed:
                 self.poke(f'the worker for item {item_id} {status}')

@@ -8,6 +8,18 @@ import time
 from uuid import uuid4
 
 from .task_workers import CodexTaskWorker, DevinTaskWorker, configured_task_worker
+from .providers import ProviderError
+
+# Failures the room should hear explained, since only the owner can fix them.
+_LOGIN_NOTE = ("The background worker's {cli} sign-in on this computer has expired, so it could not start. Say "
+               "that the owner needs to sign the worker in again ({command}); do not offer to retry until then.")
+FAILURE_NOTES = {
+    'claude_login_expired': _LOGIN_NOTE.format(cli='Claude', command='claude auth login'),
+    'codex_login_expired': _LOGIN_NOTE.format(cli='Codex', command='codex login'),
+    'codex_usage_limit': "The background worker has reached its Codex usage limit, so it could not do this. Say so briefly.",
+    'claude_unavailable': 'The Claude command-line tool is not installed on this computer.',
+    'codex_unavailable': 'The Codex command-line tool is not installed on this computer.',
+}
 from .task_artifacts import materialize_result
 
 MAX_INTERIM_CHARS = 600
@@ -249,6 +261,11 @@ class TaskCenter:
             job['status'] = 'cancelled'
         except Exception as exc:
             job.update(status='failed', error_type=type(exc).__name__)
+            code = exc.args[0] if isinstance(exc, ProviderError) and exc.args else None
+            if isinstance(code, str) and code.isidentifier() and len(code) <= 60:
+                job['error'] = code
+                if code in FAILURE_NOTES:
+                    job['note'] = FAILURE_NOTES[code]
         finally:
             job['finished_at'] = time.time()
             self._save(job)

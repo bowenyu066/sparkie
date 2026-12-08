@@ -37,6 +37,9 @@ static NSData *bridge_pending;                    // play_mutex; first 4 bytes a
 static NSData *bridge_cancel_id;                  // play_mutex; acknowledgement after worker quiesces
 @protocol SparkieShareControl <NSObject>
 - (void)shareWindowCommand:(NSString *)url;
+- (void)cameraCommand:(NSString *)url;
+- (void)cameraSending:(BOOL)on;
+- (void)bridgeClosed;
 @end
 static id<SparkieShareControl> app_delegate;      // main-thread receiver for UI commands
 static pthread_mutex_t out_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -223,7 +226,8 @@ static void *bridge_serve(void *unused) {
         [bridge_outgoing removeAllObjects];
         pthread_mutex_unlock(&out_mutex);
         bridge_client = fd;
-        bridge_emit('H', "cancel-v1,dual-input-v1", (unsigned)strlen("cancel-v1,dual-input-v1"));
+        static const char *hello = "cancel-v1,dual-input-v1,camera-v1";
+        bridge_emit('H', hello, (unsigned)strlen(hello));
         if (bridge_sending) bridge_emit('M', NULL, 0);
         pthread_t writer;
         pthread_create(&writer, NULL, bridge_writer, (void *)(intptr_t)fd);
@@ -245,6 +249,14 @@ static void *bridge_serve(void *unused) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [app_delegate shareWindowCommand:url];
                 });
+            } else if (header[0] == 'W') {
+                // Camera control: payload is the board URL to send as Sparkie's video;
+                // empty payload turns the video off.
+                NSString *url = size ? [[NSString alloc] initWithData:payload
+                                                             encoding:NSUTF8StringEncoding] : @"";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [app_delegate cameraCommand:url ?: @""];
+                });
             } else if (header[0] == 'P' && size > 4 && size % 2 == 0) {
                 pthread_mutex_lock(&play_mutex);
                 if (bridge_playing || bridge_pending) bridge_error("playback_active");
@@ -257,8 +269,13 @@ static void *bridge_serve(void *unused) {
             } else break;
         }
         bridge_fail();
+        // Under the writer's mutex, so the writer cannot miss the wakeup between check and wait.
+        pthread_mutex_lock(&out_mutex);
         bridge_client = -1;
         pthread_cond_broadcast(&out_cv);
+        pthread_mutex_unlock(&out_mutex);
+        // Without its session the helper must not keep showing a board that no longer updates.
+        dispatch_async(dispatch_get_main_queue(), ^{ [app_delegate bridgeClosed]; });
         pthread_join(writer, NULL);
         close(fd);
         pthread_mutex_lock(&play_mutex);
@@ -323,6 +340,8 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     bridge_emit('U', bytes, (unsigned)packet.length);
 }
 
+@class SparkieCamera;
+
 @interface SparkieReceiver : NSObject <NSApplicationDelegate, ZoomSDKAuthDelegate,
     ZoomSDKMeetingServiceDelegate, ZoomSDKMeetingRecordDelegate, ZoomSDKAudioRawDataDelegate,
     ZoomSDKVirtualAudioMicDelegate, ZoomSDKShareSourceDelegate, SparkieShareControl>
@@ -330,7 +349,10 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
 @property ZoomSDKAudioRawDataHelper *audio;
 @property BOOL voice;
 @property BOOL recording;
-@property BOOL requested;
+@property unsigned requestedHost;        // the host last asked to allow recording (0: nobody yet)
+@property BOOL requestPending;           // that request awaits an answer
+@property NSTimeInterval retryAt;        // when that host may be asked again (INFINITY: said no)
+@property BOOL waitingForHost;
 @property BOOL stopping;
 @property BOOL hostMuted;
 @property int exitCode;
@@ -349,17 +371,97 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
 @property NSTimer *shareTimer;
 @property BOOL shareAccessRequested;
 @property int lastShareStatus;
+@property BOOL shareFramed;             // a board frame has reached the raw share since the last request
+@property BOOL appSharePending;         // app-share fallback accepted, not yet begun
+@property unsigned shareSourceID;       // Zoom's id for Sparkie's running share (0: unknown)
 @property ZoomSDKShareSender *shareSender;
-@property NSTimer *shareFrameTimer;
+@property NSTimer *shareFrameTimer;     // snapshots the board for the share and the camera
+@property NSString *boardURL;
+@property SparkieCamera *camera;
+@property BOOL cameraWanted;
+@property BOOL cameraSourceSet;
+@property int cameraAttempts;
+@property BOOL cameraFramed;            // a board frame has reached Zoom since the last request
+@property NSTimer *cameraTimer;
+@property int lastCameraStatus;
 @property NSMutableData *shareI420;
+@property NSMutableData *cameraI420;     // the board at the camera's size, re-sent every tick
+@property unsigned cameraI420Width, cameraI420Height;
 @property BOOL shareSnapshotPending;
 - (void)publishParticipants;
+- (void)participantTick;
+- (unsigned)recordingApprover;
 - (void)ensureUnmuted;
 - (void)shareWindowCommand:(NSString *)url;
 - (void)emitShareStatus:(int)status;
 - (void)tryStartShare;
 - (void)stopShare;
+- (void)shareEnded;
+- (void)loadBoard:(NSString *)url;
+- (void)updateFrameTimer;
+- (void)tryStartCamera;
+- (void)stopCamera;
+- (void)emitCameraStatus:(int)status;
 - (void)shutdown;
+@end
+
+// Virtual camera: Zoom pulls Sparkie's video from here instead of a physical camera.
+// A separate object because its onStopSend selector collides with the share source's.
+@interface SparkieCamera : NSObject <ZoomSDKVirtualVideoSourceDelegate>
+@property ZoomSDKRawDataSender *sender;  // main thread
+@property BOOL sending;                  // main thread
+@property unsigned width, height;        // main thread; the frame size Zoom accepts
+@end
+@implementation SparkieCamera
+// Zoom keeps only the capability-sized part of a frame (a bigger frame shows as a cropped,
+// upscaled corner), so frames are made at a size Zoom offers: the largest one up to 1080p (the
+// board is fitted in with bars), a 16:9 one winning only a tie; else the one it suggests.
+// (Zoom on macOS offered 320x180 and 640x480: 640x480 carries a 640x360 board, 4x the pixels.)
+- (void)choose:(NSArray *)capabilityList suggest:(ZoomSDKVideoCapabilityItem *)suggestCap {
+    unsigned w = suggestCap ? [suggestCap getWidth] : 0, h = suggestCap ? [suggestCap getHeight] : 0;
+    if ((w | h) & 1) w = h = 0;  // I420 needs even sizes; never round into a mode Zoom did not offer
+    unsigned bestW = 0, bestH = 0;
+    double bestArea = 0;  // area of the board once fitted (16:9) into the frame
+    for (id item in capabilityList) {
+        if (![item isKindOfClass:ZoomSDKVideoCapabilityItem.class]) continue;
+        unsigned cw = [item getWidth], ch = [item getHeight];
+        printf("CAMERA_CAP %ux%u@%u\n", cw, ch, [item getFrame]);
+        if (!cw || !ch || (cw | ch) & 1 || cw > 1920 || ch > 1080) continue;
+        double area = MIN(cw, ch * 16.0 / 9) * MIN(ch, cw * 9.0 / 16);
+        BOOL wide = cw * 9 == ch * 16;
+        if (area > bestArea || (area == bestArea && wide)) { bestArea = area; bestW = cw; bestH = ch; }
+    }
+    if (bestW) { w = bestW; h = bestH; }
+    if (!w || !h) { w = 1280; h = 720; }  // Zoom listed nothing usable
+    printf("CAMERA_SIZE %ux%u suggest=%ux%u\n", w, h,
+           suggestCap ? [suggestCap getWidth] : 0, suggestCap ? [suggestCap getHeight] : 0);
+    dispatch_async(dispatch_get_main_queue(), ^{ self.width = w; self.height = h; });
+}
+- (void)onInitialize:(ZoomSDKRawDataSender *)sender supportedCapabilityList:(NSArray *)capabilityList
+      suggestCapability:(ZoomSDKVideoCapabilityItem *)suggestCap {
+    printf("CAMERA_INIT suggest=%ux%u@%u\n", suggestCap ? [suggestCap getWidth] : 0,
+           suggestCap ? [suggestCap getHeight] : 0, suggestCap ? [suggestCap getFrame] : 0);
+    [self choose:capabilityList suggest:suggestCap];
+    dispatch_async(dispatch_get_main_queue(), ^{ self.sender = sender; });
+}
+- (void)onPropertyChange:(NSArray *)supportedCapabilityList suggestCapability:(ZoomSDKVideoCapabilityItem *)suggestCap {
+    printf("CAMERA_PROPERTY_CHANGE\n");
+    [self choose:supportedCapabilityList suggest:suggestCap];
+}
+- (void)onStartSend {
+    printf("CAMERA_SEND_START\n");
+    dispatch_async(dispatch_get_main_queue(), ^{ self.sending = YES; [app_delegate cameraSending:YES]; });
+}
+- (void)onStopSend {
+    printf("CAMERA_SEND_STOP\n");
+    dispatch_async(dispatch_get_main_queue(), ^{ self.sending = NO; [app_delegate cameraSending:NO]; });
+}
+- (void)onUninitialize {
+    printf("CAMERA_UNINIT\n");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.sending = NO; self.sender = nil; [app_delegate cameraSending:NO];
+    });
+}
 @end
 
 @implementation SparkieReceiver
@@ -508,13 +610,17 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
                 selector:@selector(ensureUnmuted) userInfo:nil repeats:YES];
         }
         bridge_self_id = [[actions getMyself] getUserID];
-        if (self.voice && !self.participantTimer) {
+        if (!self.participantTimer) {
+            // Also retries the recording request: the host may join after Sparkie, or change.
             self.participantTimer = [NSTimer scheduledTimerWithTimeInterval:1 target:self
-                selector:@selector(publishParticipants) userInfo:nil repeats:YES];
+                selector:@selector(participantTick) userInfo:nil repeats:YES];
         }
+        // Hears when Sparkie's own share ends from outside (the host stops it, someone takes over).
+        [[[ZoomSDK sharedSDK] getMeetingService] getASController].delegate = (id<ZoomSDKASControllerDelegate>)self;
         [self publishParticipants];
         [self tryAudio];
         [self tryStartShare];
+        [self tryStartCamera];
     } else if (state == ZoomSDKMeetingStatus_Failed) {
         self.exitCode = 1; [self shutdown];
     } else if (state == ZoomSDKMeetingStatus_Ended) {
@@ -541,14 +647,44 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
         self.lastParticipants = data;
     }
 }
+- (void)participantTick {
+    [self publishParticipants];
+    [self tryAudio];
+}
+// Someone who can allow Sparkie to record: the host, else a co-host. 0 while there is nobody.
+- (unsigned)recordingApprover {
+    ZoomSDKMeetingActionController *actions = [[[ZoomSDK sharedSDK] getMeetingService] getMeetingActionController];
+    unsigned cohost = 0;
+    for (NSNumber *ident in [actions getParticipantsList]) {
+        ZoomSDKUserInfo *user = [actions getUserByUserID:ident.unsignedIntValue];
+        if (!user || [user isMySelf]) continue;
+        if ([user isHost]) return ident.unsignedIntValue;
+        if (!cohost && [user getUserRole] == UserRole_CoHost) cohost = ident.unsignedIntValue;
+    }
+    return cohost;
+}
 - (void)tryAudio {
-    if (self.recording || self.stopping) return;
+    if (self.recording || self.stopping || !self.inMeeting) return;
     ZoomSDKMeetingRecordController *record = [[[ZoomSDK sharedSDK] getMeetingService] getRecordController];
     if ([record canStartRawRecording] != ZoomSDKError_Success) {
-        if (!self.requested) {
-            self.requested = YES;
-            printf("REQUEST_RECORDING_PRIVILEGE result=%d\n", [record requestLocalRecordingPrivilege]);
+        // Ask whoever can allow it, once they are here. A request made with nobody to answer it
+        // goes nowhere, so the host who joins later is asked then; a new host is asked again, and so
+        // is the same one after a request timed out or failed. A host who said no is not nagged.
+        NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+        unsigned approver = [self recordingApprover];
+        if (!approver) {
+            if (!self.waitingForHost) { self.waitingForHost = YES; printf("RECORDING_WAITING_FOR_HOST\n"); }
+            return;
         }
+        self.waitingForHost = NO;
+        // A new approver is asked at once; the same one only when its retry time has come.
+        if (approver == self.requestedHost && now < self.retryAt) return;
+        ZoomSDKError asked = [record requestLocalRecordingPrivilege];
+        printf("REQUEST_RECORDING_PRIVILEGE result=%d approver=%u\n", asked, approver);
+        self.requestedHost = approver;
+        self.requestPending = asked == ZoomSDKError_Success;
+        // Sent: wait for the answer, at most 90 s. Refused by the SDK: try again in 10 s, not every tick.
+        self.retryAt = now + (self.requestPending ? 90 : 10);
         return;
     }
     ZoomSDKError result = [record startRawRecording];
@@ -582,7 +718,14 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     });
 }
 - (void)onLocalRecordingPrivilegeRequestStatus:(ZoomSDKRequestLocalRecordingStatus)status {
-    printf("RECORDING_REQUEST_STATUS status=%d\n", status);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        printf("RECORDING_REQUEST_STATUS status=%d\n", status);
+        self.requestPending = NO;
+        // Unanswered: the same host may be asked again. Denied: only a new host is.
+        if (status == ZoomSDKRequestLocalRecordingStatus_Timeout) self.retryAt = 0;
+        if (status == ZoomSDKRequestLocalRecordingStatus_Denied) self.retryAt = INFINITY;
+        if (status == ZoomSDKRequestLocalRecordingStatus_Granted) [self tryAudio];
+    });
 }
 // Required protocol callbacks for features this probe does not enable.
 - (void)onRecord2MP4Done:(BOOL)success Path:(NSString *)recordPath {}
@@ -632,20 +775,10 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     if (!url.length) { self.shareWanted = NO; [self stopShare]; return; }
     self.shareWanted = YES;
     self.shareURL = url;
-    if (!self.shareWindow) {
-        NSRect frame = NSMakeRect(80, 80, 1280, 760);
-        self.shareWindow = [[NSWindow alloc] initWithContentRect:frame
-            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                      NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
-            backing:NSBackingStoreBuffered defer:NO];
-        self.shareWindow.title = @"Sparkie Workspace";
-        self.shareWindow.releasedWhenClosed = NO;
-        self.shareView = [[WKWebView alloc] initWithFrame:frame];
-        self.shareWindow.contentView = self.shareView;
-    }
-    [self.shareView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url]]];
-    [self.shareWindow orderFrontRegardless];
-    printf("SHARE_WINDOW_LOAD url=%s\n", url.UTF8String);
+    [self loadBoard:url];
+    if (self.sharing) return;  // already up: only the page changes
+    self.shareFramed = NO;
+    self.lastShareStatus = -1;  // each request reports its own outcome, even a repeat of the last one
     // A brand-new window needs a WindowServer pass before the SDK lists it as
     // shareable; retry like the unmute loop until the share is up.
     if (!self.shareTimer) {
@@ -653,6 +786,130 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
             selector:@selector(tryStartShare) userInfo:nil repeats:YES];
     }
     [self tryStartShare];
+}
+// One window holds the page that the share and the camera both send. It stays on screen:
+// WebKit throttles hidden pages, which would freeze the board.
+- (void)loadBoard:(NSString *)url {
+    if (!self.shareWindow) {
+        NSRect frame = NSMakeRect(80, 80, 1280, 720);
+        self.shareWindow = [[NSWindow alloc] initWithContentRect:frame
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                      NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+            backing:NSBackingStoreBuffered defer:NO];
+        self.shareWindow.title = @"Sparkie Board";
+        self.shareWindow.releasedWhenClosed = NO;
+        self.shareView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+        self.shareWindow.contentView = self.shareView;
+    }
+    NSURL *target = [NSURL URLWithString:url];
+    if (target && ![url isEqualToString:self.boardURL ?: @""]) {
+        self.boardURL = url;
+        self.shareI420 = nil;  // never send the previous page's pixels as the new board
+        self.cameraI420 = nil;
+        [self.shareView loadRequest:[NSURLRequest requestWithURL:target]];
+        printf("BOARD_LOAD url=%s\n", url.UTF8String);
+    }
+    [self.shareWindow orderFrontRegardless];
+}
+- (void)updateFrameTimer {
+    BOOL needed = (self.shareSender || (self.cameraWanted && self.camera.sending)) && !self.stopping;
+    if (needed && !self.shareFrameTimer) {
+        self.shareFrameTimer = [NSTimer scheduledTimerWithTimeInterval:0.2
+            target:self selector:@selector(captureShareFrame) userInfo:nil repeats:YES];
+    } else if (!needed) {
+        [self.shareFrameTimer invalidate]; self.shareFrameTimer = nil;
+    }
+}
+- (void)cameraCommand:(NSString *)url {
+    if (!self.voice || self.stopping) return;
+    if (!url.length) { [self stopCamera]; return; }
+    self.cameraWanted = YES;
+    self.cameraAttempts = 0;
+    self.cameraFramed = NO;
+    self.lastCameraStatus = -1;  // each request reports its own outcome, even a repeat of the last one
+    [self loadBoard:url];
+    [self tryStartCamera];
+    // Unmuting video can be dropped while the meeting is still settling; retry until frames flow.
+    if (!self.cameraTimer) {
+        self.cameraTimer = [NSTimer scheduledTimerWithTimeInterval:3 target:self
+            selector:@selector(tryStartCamera) userInfo:nil repeats:YES];
+    }
+}
+- (void)tryStartCamera {
+    if (!self.cameraWanted || !self.inMeeting || self.stopping) return;
+    if (self.cameraFramed) { [self.cameraTimer invalidate]; self.cameraTimer = nil; return; }
+    if (!self.cameraSourceSet) {
+        ZoomSDKRawDataVideoSourceController *source = nil;
+        ZoomSDKError helper = [[[ZoomSDK sharedSDK] getRawDataController] getRawDataVideoSourceHelper:&source];
+        if (!self.camera) self.camera = [SparkieCamera new];
+        ZoomSDKError installed = (helper == ZoomSDKError_Success && source)
+            ? [source setExternalVideoSource:self.camera videoDataFormat:ZoomSDKFrameDataFormat_I420_Limited]
+            : helper;
+        printf("CAMERA_SOURCE_SET helper=%d result=%d\n", helper, installed);
+        if (helper != ZoomSDKError_Success || !source || installed != ZoomSDKError_Success) {
+            // Never fall through to unmuting: without our source Zoom would open the real camera.
+            self.cameraWanted = NO;
+            [self.cameraTimer invalidate]; self.cameraTimer = nil;
+            [self emitCameraStatus:2];
+            return;
+        }
+        self.cameraSourceSet = YES;
+    }
+    ZoomSDKMeetingActionController *actions = [[[ZoomSDK sharedSDK] getMeetingService] getMeetingActionController];
+    if (self.cameraAttempts >= 6) {
+        // No board frame reached Zoom (video never started, or started without a usable sender
+        // or snapshot): turn video off so the room never sees a blank tile, and let Python fall back.
+        printf("CAMERA_GIVE_UP sending=%d\n", self.camera.sending);
+        self.cameraWanted = NO;
+        [self.cameraTimer invalidate]; self.cameraTimer = nil;
+        printf("CAMERA_MUTE result=%d\n", [actions actionMeetingWithCmd:ActionMeetingCmd_MuteVideo userID:0 onScreen:0]);
+        [self updateFrameTimer];
+        [self emitCameraStatus:3];
+        return;
+    }
+    self.cameraAttempts++;
+    if (self.camera.sending) return;  // video is on; waiting for the first frame to go out
+    printf("CAMERA_UNMUTE attempt=%d result=%d\n", self.cameraAttempts,
+           [actions actionMeetingWithCmd:ActionMeetingCmd_UnMuteVideo userID:0 onScreen:0]);
+}
+- (void)cameraSending:(BOOL)on {
+    if (on && !self.cameraWanted) {
+        // Video came on without a board to send (host asked to start video): turn it back off.
+        ZoomSDKMeetingActionController *actions = [[[ZoomSDK sharedSDK] getMeetingService] getMeetingActionController];
+        [actions actionMeetingWithCmd:ActionMeetingCmd_MuteVideo userID:0 onScreen:0];
+    }
+    if (!on) {
+        self.cameraFramed = NO;
+        if (self.lastCameraStatus == 1) [self emitCameraStatus:0];
+    }
+    // "on" is reported by sendCameraFrame, once a frame has actually gone out.
+    [self updateFrameTimer];
+}
+- (void)bridgeClosed {
+    if (bridge_client >= 0 || self.stopping) return;  // a new session already connected
+    printf("BRIDGE_CLOSED board_off=1\n");
+    if (self.cameraWanted || self.camera.sending) [self stopCamera];
+    if (self.shareWanted) [self stopShare];
+}
+- (void)stopCamera {
+    BOOL wasOn = self.cameraWanted || self.camera.sending;
+    self.cameraWanted = NO;
+    self.cameraFramed = NO;
+    [self.cameraTimer invalidate]; self.cameraTimer = nil;
+    if (wasOn && self.inMeeting) {
+        // The external source stays installed so a later unmute can never reach the real camera.
+        ZoomSDKMeetingActionController *actions = [[[ZoomSDK sharedSDK] getMeetingService] getMeetingActionController];
+        printf("CAMERA_MUTE result=%d\n", [actions actionMeetingWithCmd:ActionMeetingCmd_MuteVideo userID:0 onScreen:0]);
+    }
+    if (!self.shareWanted) [self.shareWindow orderOut:nil];
+    [self updateFrameTimer];
+    [self emitCameraStatus:0];
+}
+- (void)emitCameraStatus:(int)status {
+    if (status == self.lastCameraStatus) return;
+    self.lastCameraStatus = status;
+    char code = (char)status;
+    bridge_emit('W', &code, 1);
 }
 - (void)emitShareStatus:(int)status {
     if (status == self.lastShareStatus) return;
@@ -679,9 +936,9 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
         ZoomSDKError raw = [rawShare setExternalShareSource:self shareAudioSource:nil];
         printf("RAW_SHARE result=%d\n", raw);
         if (raw == ZoomSDKError_Success) {
+            // Accepted, not yet on screen: "sharing" goes out with the first frame Zoom takes.
             self.sharing = YES;
             [self.shareTimer invalidate]; self.shareTimer = nil;
-            [self emitShareStatus:1];
             return;
         }
     }
@@ -717,25 +974,69 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     ZoomSDKError result = [share startAppShare:windowID];
     printf("APP_SHARE result=%d\n", result);
     if (result == ZoomSDKError_Success) {
+        // Accepted; "sharing" goes out when Zoom reports the share begun (onSharingStatusChanged).
         self.sharing = YES;
+        self.appSharePending = YES;
         [self.shareTimer invalidate]; self.shareTimer = nil;
-        [self emitShareStatus:1];
     } else {
         [self emitShareStatus:4];
     }
 }
 - (void)stopShare {
     self.shareWanted = NO;
+    self.shareFramed = NO;
+    self.appSharePending = NO;
+    self.shareSourceID = 0;
     [self.shareTimer invalidate]; self.shareTimer = nil;
-    [self.shareFrameTimer invalidate]; self.shareFrameTimer = nil;
     self.shareSender = nil;
-    self.shareI420 = nil;
+    [self updateFrameTimer];
     if (self.sharing) {
         ZoomSDKASController *share = [[[ZoomSDK sharedSDK] getMeetingService] getASController];
         if (share) [share stopShare];
         self.sharing = NO;
     }
-    [self.shareWindow orderOut:nil];
+    if (!self.cameraWanted) [self.shareWindow orderOut:nil];
+    [self emitShareStatus:0];
+}
+// ZoomSDKASControllerDelegate (only this callback): a share of Sparkie's that ends is over, whichever
+// way it was started; without this an app share stopped by the host would still count as running.
+- (void)onSharingStatusChanged:(ZoomSDKSharingSourceInfo *)shareInfo {
+    ZoomSDKShareStatus status = shareInfo.status;
+    unsigned user = shareInfo.userID, source = shareInfo.shareSourceID;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        printf("SHARE_STATUS status=%d user=%u source=%u\n", (int)status, user, source);
+        if (self.stopping || !self.sharing) return;
+        if (status == ZoomSDKShareStatus_SelfBegin) {
+            self.shareSourceID = source;
+            if (self.appSharePending) { self.appSharePending = NO; [self emitShareStatus:1]; }
+            return;
+        }
+        // Only the end of the share running now: a late end of one Sparkie already stopped is old news.
+        if (status != ZoomSDKShareStatus_SelfEnd || !self.shareSourceID || source != self.shareSourceID) return;
+        [self shareEnded];
+    });
+}
+- (void)onFailedToStartShare {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        printf("SHARE_START_FAILED\n");
+        if (!self.appSharePending) return;
+        self.appSharePending = NO;
+        self.sharing = NO;
+        self.shareWanted = NO;
+        [self emitShareStatus:4];
+    });
+}
+// The share ended from outside (the host stopped it, someone took over): it stays off until asked again.
+- (void)shareEnded {
+    self.shareWanted = NO;
+    [self.shareTimer invalidate]; self.shareTimer = nil;
+    self.shareSender = nil;
+    self.sharing = NO;
+    self.shareFramed = NO;
+    self.appSharePending = NO;
+    self.shareSourceID = 0;
+    [self updateFrameTimer];
+    if (!self.cameraWanted) [self.shareWindow orderOut:nil];
     [self emitShareStatus:0];
 }
 // ZoomSDKShareSourceDelegate: the SDK asks for frames while the raw share runs.
@@ -744,24 +1045,80 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.shareWanted || self.stopping || !sender) return;
         self.shareSender = sender;
-        if (!self.shareFrameTimer) {
-            self.shareFrameTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
-                target:self selector:@selector(captureShareFrame) userInfo:nil repeats:YES];
-        }
+        [self updateFrameTimer];
     });
 }
 - (void)onStopSend {
     printf("RAW_SHARE_SEND_STOP\n");
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.shareSender = nil;
-        self.shareI420 = nil;
-        self.sharing = NO;
-        [self.shareFrameTimer invalidate]; self.shareFrameTimer = nil;
-        [self emitShareStatus:0];
+        // Without a sender this is the late stop of a share Sparkie already ended (stopShare clears it),
+        // not of one started since.
+        if (!self.shareSender || self.stopping) return;
+        [self shareEnded];
     });
 }
+- (void)sendCameraFrame {
+    unsigned W = self.camera.width, H = self.camera.height;
+    if (!self.cameraWanted || !self.camera.sending || !self.camera.sender || !W || !H ||
+        self.cameraI420Width != W || self.cameraI420Height != H || self.cameraI420.length != W * H * 3 / 2) return;
+    [self.camera.sender sendRawData:(char *)self.cameraI420.mutableBytes width:W height:H
+                         dataLength:W * H * 3 / 2 rotation:ZoomSDKLOCAL_DEVICE_ROTATION_ACTION_0];
+    static int cameraLog;
+    if (cameraLog++ < 3) printf("CAMERA_FRAME sent %ux%u\n", W, H);
+    if (!self.cameraFramed) {
+        self.cameraFramed = YES;
+        [self.cameraTimer invalidate]; self.cameraTimer = nil;
+        [self emitCameraStatus:1];
+    }
+}
+// Draws the snapshot into a W x H limited-range I420 frame. fit keeps the page's shape (black
+// bars where the frame's shape differs); otherwise it fills the frame.
+- (NSMutableData *)i420From:(NSImage *)image width:(unsigned)W height:(unsigned)H fit:(BOOL)fit
+                       into:(NSMutableData *)buffer {
+    // bitmapFormat must stay 0 (premultiplied): CoreGraphics bitmap contexts
+    // cannot draw into AlphaNonpremultiplied, the draw silently yields black.
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:W pixelsHigh:H bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bitmapFormat:0 bytesPerRow:W * 4 bitsPerPixel:32];
+    if (!rep) return nil;
+    NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (!ctx) return nil;
+    memset(rep.bitmapData, 0, (size_t)rep.bytesPerRow * H);
+    NSRect target = NSMakeRect(0, 0, W, H);
+    if (fit && image.size.width > 0 && image.size.height > 0) {
+        CGFloat k = MIN(W / image.size.width, H / image.size.height);
+        CGFloat w = image.size.width * k, h = image.size.height * k;
+        target = NSMakeRect((W - w) / 2, (H - h) / 2, w, h);
+    }
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:ctx];
+    ctx.imageInterpolation = NSImageInterpolationHigh;
+    [image drawInRect:target];
+    [NSGraphicsContext restoreGraphicsState];
+    if (buffer.length != W * H * 3 / 2) buffer = [NSMutableData dataWithLength:W * H * 3 / 2];
+    if (!buffer) return nil;
+    unsigned char *src = rep.bitmapData, *yp = buffer.mutableBytes;
+    unsigned char *up = yp + W * H, *vp = up + W * H / 4;
+    for (unsigned y = 0; y < H; y++) {
+        unsigned char *row = src + y * rep.bytesPerRow;
+        for (unsigned x = 0; x < W; x++) {
+            int r = row[x * 4], g = row[x * 4 + 1], b = row[x * 4 + 2];
+            yp[y * W + x] = (unsigned char)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            if (!(y & 1) && !(x & 1)) {
+                up[(y / 2) * (W / 2) + x / 2] =
+                    (unsigned char)(((112 * b - 38 * r - 74 * g + 128) >> 8) + 128);
+                vp[(y / 2) * (W / 2) + x / 2] =
+                    (unsigned char)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+        }
+    }
+    return buffer;
+}
 - (void)captureShareFrame {
-    if (!self.shareSender || !self.shareView || self.shareSnapshotPending || self.stopping) return;
+    if (!self.shareView || self.stopping || (!self.shareSender && !(self.cameraWanted && self.camera.sending))) return;
+    [self sendCameraFrame];
+    if (self.shareSnapshotPending) return;
     self.shareSnapshotPending = YES;
     ZoomSDKShareSender *sender = self.shareSender;
     WKSnapshotConfiguration *shot = [WKSnapshotConfiguration new];
@@ -769,44 +1126,28 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     [self.shareView takeSnapshotWithConfiguration:shot completionHandler:
         ^(NSImage *image, NSError *error) {
         self.shareSnapshotPending = NO;
-        if (!image || sender != self.shareSender || self.stopping) return;
-        static const unsigned W = 1280, H = 720;
-        // bitmapFormat must stay 0 (premultiplied): CoreGraphics bitmap contexts
-        // cannot draw into AlphaNonpremultiplied, the draw silently yields black.
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
-            pixelsWide:W pixelsHigh:H bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
-            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
-            bitmapFormat:0 bytesPerRow:W * 4 bitsPerPixel:32];
-        if (!rep) return;
-        NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-        if (!ctx) return;
-        [NSGraphicsContext saveGraphicsState];
-        [NSGraphicsContext setCurrentContext:ctx];
-        [image drawInRect:NSMakeRect(0, 0, W, H)];
-        [NSGraphicsContext restoreGraphicsState];
-        if (!self.shareI420) self.shareI420 = [NSMutableData dataWithLength:W * H * 3 / 2];
-        if (!self.shareI420) return;
-        unsigned char *src = rep.bitmapData, *yp = self.shareI420.mutableBytes;
-        unsigned char *up = yp + W * H, *vp = up + W * H / 4;
-        for (unsigned y = 0; y < H; y++) {
-            unsigned char *row = src + y * rep.bytesPerRow;
-            for (unsigned x = 0; x < W; x++) {
-                int r = row[x * 4], g = row[x * 4 + 1], b = row[x * 4 + 2];
-                yp[y * W + x] = (unsigned char)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-                if (!(y & 1) && !(x & 1)) {
-                    up[(y / 2) * (W / 2) + x / 2] =
-                        (unsigned char)(((112 * b - 38 * r - 74 * g + 128) >> 8) + 128);
-                    vp[(y / 2) * (W / 2) + x / 2] =
-                        (unsigned char)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-                }
-            }
+        if (!image || self.stopping) return;
+        if (self.cameraWanted && self.camera.sending && self.camera.width && self.camera.height) {
+            unsigned W = self.camera.width, H = self.camera.height;
+            self.cameraI420 = [self i420From:image width:W height:H fit:YES into:self.cameraI420];
+            self.cameraI420Width = self.cameraI420 ? W : 0;
+            self.cameraI420Height = self.cameraI420 ? H : 0;
+            [self sendCameraFrame];
         }
+        if (!sender || sender != self.shareSender) return;
+        static const unsigned W = 1280, H = 720;
+        self.shareI420 = [self i420From:image width:W height:H fit:NO into:self.shareI420];
+        if (!self.shareI420) return;
         ZoomSDKError sent = [sender sendShareFrame:self.shareI420.mutableBytes width:W height:H
             frameLength:W * H * 3 / 2 format:ZoomSDKFrameDataFormat_I420_Limited];
         static int sentLog;
         if (sent != ZoomSDKError_Success || sentLog < 3) {
             printf("RAW_SHARE_FRAME result=%d\n", sent);
             sentLog++;
+        }
+        if (sent == ZoomSDKError_Success && !self.shareFramed) {
+            self.shareFramed = YES;
+            [self emitShareStatus:1];
         }
     }];
 }
@@ -873,6 +1214,8 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     [self.participantTimer invalidate]; self.participantTimer = nil;
     [self.unmuteTimer invalidate]; self.unmuteTimer = nil;
     [self stopShare];
+    [self stopCamera];
+    [self.shareFrameTimer invalidate]; self.shareFrameTimer = nil;
     [self.shareWindow close]; self.shareWindow = nil; self.shareView = nil;
     if (self.voice) {
         // Stop the sender before tearing down SDK objects. Keep the virtual source
@@ -885,6 +1228,7 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     if (self.recording) [meeting.getRecordController stopRawRecording];
     meeting.delegate = nil;
     meeting.getRecordController.delegate = nil;
+    [meeting getASController].delegate = nil;
     [meeting leaveMeetingWithCmd:LeaveMeetingCmd_Leave];
     [[ZoomSDK sharedSDK] unInitSDK];
     printf("RECEIVER_STOPPED exit=%d\n", self.exitCode);

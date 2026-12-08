@@ -23,9 +23,9 @@ class ZoomArtifactTests(unittest.IsolatedAsyncioTestCase):
     def test_main_page_navigation_is_a_foreground_presentation_control(self):
         config = session_config('test')['session']
         hide = next(tool for tool in config['tools'] if tool['name'] == 'hide_artifact')
-        self.assertIn('return to the main artifact workspace/list', hide['description'])
+        self.assertIn('Take the report off your meeting board', hide['description'])
         self.assertIn('not stop Zoom screen sharing', hide['description'])
-        self.assertIn('main artifact page, workspace or artifact list mean hide_artifact', config['instructions'])
+        self.assertIn('go back to the main page, the board or the meeting view mean hide_artifact', config['instructions'])
         self.assertIn('not a request to edit a website or delegate a background task', config['instructions'])
 
     async def test_zoom_addressed_task_names_image_and_controls_presentation_with_interruption_guard(self):

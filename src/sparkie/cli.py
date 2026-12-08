@@ -45,7 +45,7 @@ def doctor():
                 pass
     for name, present in checks.items():
         print(f"{'OK     ' if present else 'MISSING'} {name}")
-    backend = os.getenv('SPARKIE_TASK_BACKEND') or 'claude'
+    backend = os.getenv('SPARKIE_TASK_BACKEND') or 'codex'
     checks['TASK_CLI'] = shutil.which(backend) is not None
     print(f"Task backend: {backend}; CLI: {'found' if checks['TASK_CLI'] else 'missing'}")
     print(f"Zoom platform: {target}; host architecture: {platform.machine()}; SDK must match its runtime architecture.")
@@ -75,7 +75,7 @@ def main():
     workspace.add_argument("--port", type=int, default=8790)
     workspace.add_argument("--db", type=Path, default=Path("output/workspace.db"))
     workspace.add_argument("--worker", choices=["claude", "codex", "devin", "demo"],
-                           default=os.getenv("SPARKIE_TASK_BACKEND") or "claude",
+                           default=os.getenv("SPARKIE_TASK_BACKEND") or "codex",
                            help="demo produces simulated artifacts without a model")
     args = parser.parse_args()
     if args.command == "doctor":

@@ -24,6 +24,8 @@ from .dispatcher_backends import configured_dispatcher
 from .event_output import EventOutput
 from .semantic_turns import SEMANTIC_EAGERNESS, SemanticTurnEars
 from .workspace_services import WorkspaceServices
+from .board import BoardFeed
+from .screen_share import ScreenShare
 
 
 SHADOW_EVENT_PREFIXES = ('dispatcher_', 'item_')
@@ -38,20 +40,57 @@ def wake_router_config(wake_router, context_entries):
     return {'mode': wake_router.mode, 'model': wake_router.model, 'context_entries': context_entries,
             'timeout_seconds': wake_router.timeout, 'attempts': getattr(wake_router, 'attempts', 1)}
 
-async def share_workspace(meeting, workspace, emit):
+BOARD_MODES = ('camera', 'share', 'off')
+
+
+def board_mode():
+    """How the meeting board reaches the room: as Sparkie's video (default; it stays visible while
+    someone else shares), as a screen share, or not at all."""
+    mode = (os.getenv('SPARKIE_ZOOM_BOARD') or 'camera').strip().lower()
+    return mode if mode in BOARD_MODES else 'camera'
+
+
+def board_url(workspace, page='dashboard.html', view=None):
+    params = {'workspace_id': workspace.workspace_id, 'server': workspace.server}
+    if view:
+        params['view'] = view  # 'camera': large type for a video tile that may arrive at 640x360
+    if os.getenv('SPARKIE_MEETING_TITLE'):
+        params['title'] = os.getenv('SPARKIE_MEETING_TITLE')
+    port = os.getenv('SPARKIE_WEB_PORT') or '5178'
+    return f'http://127.0.0.1:{port}/{page}?{urlencode(params)}'
+
+
+async def share_workspace(meeting, workspace, emit, mode=None):
+    """Put the live meeting board in front of the room. Returns how it went out: 'camera',
+    'share' or None. A camera the receiver cannot run falls back to a screen share."""
+    mode = mode or board_mode()
+    if mode == 'off':
+        emit('zoom_share_skipped', reason='board_off')
+        return None
     if not workspace.enabled or not workspace.workspace_id:
         emit('zoom_share_skipped', reason='workspace_unavailable',
              hint='Restart sparkie workspace and reconnect the session; workspace mirroring is unavailable.')
-        return
-    query = urlencode({'workspace_id': workspace.workspace_id, 'server': workspace.server})
-    port = os.getenv('SPARKIE_WEB_PORT') or '5178'
-    url = f'http://127.0.0.1:{port}/workspace.html?{query}'
+        return None
+    url = board_url(workspace)
+    if mode == 'camera' and getattr(meeting, 'camera_supported', False):
+        try:
+            camera_url = board_url(workspace, view='camera')
+            await meeting.camera_on(camera_url)
+            emit('zoom_camera_requested', workspace_id=workspace.workspace_id, url=camera_url)
+            return 'camera'
+        except Exception as exc:
+            emit('zoom_camera_failed', error_type=type(exc).__name__)
+    elif mode == 'camera':
+        emit('zoom_camera_failed', error_type='camera_unsupported',
+             hint='This Zoom receiver cannot send video (rebuild the macOS receiver); sharing the board instead.')
     try:
         await meeting.share_screen(url)
         emit('zoom_share_requested', workspace_id=workspace.workspace_id, url=url,
              hint='The workspace frontend must be running: npm --prefix frontend run dev')
+        return 'share'
     except Exception as exc:
         emit('zoom_share_failed', error_type=type(exc).__name__)
+        return None
 
 
 async def run(args):
@@ -73,6 +112,10 @@ async def run(args):
     agent = None
     dispatcher = None
     log_write_failures = [0]
+    board = BoardFeed()
+    board_fallback = []  # holds a marker while a camera board may still fall back to sharing
+    screen = []  # the ScreenShare behind the voice tools, once the board is out
+    share_state = ['stopped']  # the native helper's latest share state
     transport_name = getattr(args, 'transport', 'local')
     def emit(kind, **fields):
         if kind == 'realtime_audio_started' and agent and agent.last_speech_end is not None and audio.audio_origin is not None:
@@ -94,6 +137,19 @@ async def run(args):
             if event.get('text'):
                 asyncio.get_running_loop().create_task(
                     workspace.utterance(fields['text'], fields.get('source') or 'human', 'human'))
+        elif kind == 'zoom_share_state':
+            share_state[0] = fields.get('state')
+            if screen:
+                screen[0].state_changed(fields.get('state'))
+        elif kind == 'zoom_camera_state' and fields.get('state') in ('source_failed', 'unmute_failed'):
+            meeting = getattr(audio, 'meeting', None)
+            if board_fallback and meeting is not None:
+                board_fallback.clear()  # once: a failing share must not bounce back here
+                if screen:
+                    screen[0].camera_url = None  # no working camera page to put back after a share
+                    screen[0].showing = True
+                asyncio.get_running_loop().create_task(
+                    share_workspace(meeting, workspace, emit, mode='share'))
         elif kind == 'background_task':
             asyncio.get_running_loop().create_task(workspace.task_update(fields))
             if dispatcher is not None:
@@ -101,6 +157,8 @@ async def run(args):
             # Media belongs on the workspace channel, never the voice/audio pipe.
             if fields.get('artifact'):
                 event['artifact'] = {k: v for k, v in fields['artifact'].items() if k != 'content'}
+        for board_event in board.feed(event):
+            workspace.board(board_event)
         line = json.dumps(event, ensure_ascii=False)
         if kind not in ('audio_level', 'audio_output', 'audio_clear', 'transcript_partial'):
             try:
@@ -425,7 +483,18 @@ async def run(args):
         meeting_obj = getattr(audio, 'meeting', None)
         if transport_name == 'zoom' and hasattr(meeting_obj, 'share_screen'):
             if sharing_prepared:
-                await share_workspace(meeting_obj, workspace, emit)
+                shown = await share_workspace(meeting_obj, workspace, emit)
+                if shown == 'camera':
+                    board_fallback.append(True)
+                if workspace.enabled and workspace.workspace_id:
+                    # Sharing on request (voice tools): the board at full size; a presented report is on it.
+                    controller = ScreenShare(meeting_obj, board_url(workspace), emit,
+                        camera_url=board_url(workspace, view='camera') if shown == 'camera' else None)
+                    controller.state = share_state[0]
+                    if shown == 'share':
+                        controller.showing = True
+                    screen.append(controller)
+                    agent.screen = controller
             else:
                 emit('zoom_share_skipped', reason='workspace_services_unavailable',
                      hint='Workspace startup failed; inspect workspace_services_failed before restarting the session.')

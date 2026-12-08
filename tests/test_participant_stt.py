@@ -271,7 +271,7 @@ class MacPacketTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             meeting = ZoomMacAudioMeeting(Path(root), Path(root) / 'unused')
             meeting.port, meeting._token = 123, 'fixture'
-            for handshake, valid in [(b'cancel-v1', False), (meeting.handshake, True)]:
+            for handshake, valid in [(b'cancel-v1', False), (b'cancel-v1,dual-input-v1', True), (meeting.handshake, True)]:
                 reader = asyncio.StreamReader()
                 reader.feed_data(packet(b'H', handshake))
                 writer = Mock(drain=AsyncMock())
@@ -279,6 +279,7 @@ class MacPacketTests(unittest.IsolatedAsyncioTestCase):
                 with patch('asyncio.open_connection', new=AsyncMock(return_value=(reader, writer))):
                     if valid:
                         await meeting.connect()
+                        self.assertEqual(meeting.camera_supported, handshake == meeting.handshake)
                     else:
                         with self.assertRaisesRegex(RuntimeError, 'rebuild'):
                             await meeting.connect()

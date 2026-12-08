@@ -175,6 +175,43 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
             notifier.cancel()
             await asyncio.gather(notifier, return_exceptions=True)
 
+    async def test_a_result_cut_off_near_its_end_is_not_read_out_again(self):
+        job = await self.result_cut_at(1700, 'completed')  # 1.7 s of 2 s heard
+        self.assertEqual(job['announcement']['state'], 'offered', 'heard, so not queued again')
+        self.assertEqual(job['announcement']['attempt'], 1)
+        self.assertIn('background_notification_heard', [kind for kind, _ in self.events])
+
+    async def test_a_result_cut_early_is_read_out_again(self):
+        self.assertEqual((await self.result_cut_at(600, 'completed'))['announcement']['state'], 'pending')
+
+    async def test_a_result_the_provider_cut_short_is_read_out_again(self):
+        self.assertEqual((await self.result_cut_at(1900, 'incomplete'))['announcement']['state'], 'pending')
+
+    async def result_cut_at(self, heard_ms, status):
+        job = {'task_id': 'eligible', 'status': 'completed', 'result': 'Verified result'}
+        self.center.jobs['eligible'] = job
+        self.center._save(job)
+        self.policy.task_ids.add('eligible')
+        self.agent.ready.set()
+        notifier = asyncio.create_task(self.agent.notify_tasks())
+        try:
+            async with asyncio.timeout(1):
+                while self.creates() == 0: await asyncio.sleep(.01)
+            await self.created('notice')
+            for _ in range(10):  # 2 s of audio, all generated
+                await self.delta('notice', 'result')
+            await asyncio.wait_for(self.bridge.entered.wait(), 1)
+            await self.agent.handle({'type': 'response.output_audio.done', 'response_id': 'notice', 'item_id': 'result'})
+            await self.agent.handle({'type': 'response.done', 'response': {'id': 'notice', 'status': status}})
+            self.audio.outputs['result'].submitted = 64 * heard_ms
+            await self.activity('started')
+            await self.transcript('Okay, now look at my browser.', 'next')
+            await self.activity('stopped')
+            return job
+        finally:
+            notifier.cancel()
+            await asyncio.gather(notifier, return_exceptions=True)
+
     async def test_completion_after_ack_interruption_is_not_permanently_muted(self):
         await self.playing()
         await self.heard()

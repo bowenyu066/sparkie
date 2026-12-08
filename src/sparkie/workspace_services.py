@@ -48,7 +48,7 @@ class WorkspaceServices:
             if kind == 'backend':
                 if response.json() != {'ok': True}:
                     raise ServiceStartupError('unexpected_service')
-            elif '<title>Sparkie · Workspace</title>' not in response.text:
+            elif '<title>Sparkie Meeting Board</title>' not in response.text:
                 raise ServiceStartupError('unexpected_service')
             return True
         except (httpx.TransportError, OSError):
@@ -131,7 +131,7 @@ class WorkspaceServices:
                     frontend = [node or 'node', str(self.root / 'frontend/node_modules/vite/bin/vite.js'),
                                 str(self.root / 'frontend'),
                                 '--config', str(self.root / 'frontend/vite.config.mjs')]
-                    await self.ensure_one('frontend', f'http://127.0.0.1:{self.web_port}/workspace.html', frontend)
+                    await self.ensure_one('frontend', f'http://127.0.0.1:{self.web_port}/dashboard.html', frontend)
                 finally:
                     fcntl.flock(lock, fcntl.LOCK_UN)
             return True

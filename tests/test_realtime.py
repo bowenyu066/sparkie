@@ -247,6 +247,9 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         schema = next(t for t in TOOLS if t['name'] == 'delegate_task')
         self.assertEqual(schema['parameters']['properties']['needs_accounts']['type'], 'boolean')
         self.assertNotIn('needs_accounts', schema['parameters']['required'])
+        flag = schema['parameters']['properties']['needs_accounts']['description']
+        for reach in ('screen', 'open apps or windows', 'local files', 'browser', 'checking whether you can see or reach'):
+            self.assertIn(reach, flag)
 
     async def test_an_interim_report_read_through_task_status_is_not_announced_again(self):
         offered = []
