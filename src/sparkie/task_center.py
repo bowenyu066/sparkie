@@ -11,6 +11,9 @@ from .task_workers import CodexTaskWorker, DevinTaskWorker, configured_task_work
 from .task_artifacts import materialize_result
 from .task_scope import obsolete_references, refers_to_job
 
+MAX_INTERIM_CHARS = 600
+MAX_INTERIM_REPORTS = 6
+
 
 class TranscriptLedger:
     def __init__(self, directory):
@@ -47,6 +50,7 @@ class TaskCenter:
                           else asyncio.Semaphore(self.max_parallel))
         self.notifications = asyncio.Queue()
         self.notified = set()
+        self.announcement_order = -1
         self.updates = {}
         self.warmup = None
         self.closing = False
@@ -67,9 +71,13 @@ class TaskCenter:
         """Persist all jobs and report this one. Only submit is strict: elsewhere a failed write
         must not hide a status change, and the next save rewrites every job anyway."""
         announce = job.get('announce', True)
-        if announce and job['status'] in ('completed', 'failed') and 'announcement' not in job:
-            job['announcement'] = {'state': 'pending', 'attempt': 0,
-                                   'order': len(self.notified)}
+        notice = job.get('announcement')
+        if announce and job['status'] in ('completed', 'failed') and (notice is None or notice.get('interim')):
+            # The final result replaces an interim report, heard or not; attempts keep counting up so
+            # an offer of the interim can never confirm or defer the result.
+            job['announcement'] = {'state': 'pending', 'attempt': (notice or {}).get('attempt', 0),
+                                   'order': self._next_order()}
+            job.pop('interim_news', None)  # it described the last report, not the result
         path = self.ledger.directory / 'tasks.json'
         temporary = path.with_suffix('.tmp')
         # Progress events rewrite this file often, and several tasks may run at once, so it holds
@@ -89,6 +97,42 @@ class TaskCenter:
             self.notified.add(job['task_id'])
             self.notifications.put_nowait(self.status(job['task_id']))
 
+    def _next_order(self):
+        self.announcement_order += 1
+        return self.announcement_order
+
+    def _interim(self, job, text, news=True):
+        """A running worker reported where it stands. Keep it for status questions and, for work the
+        voice announces, queue it to be said; dispatcher-started work is reported by the dispatcher."""
+        reports = job.setdefault('interim_reports', [])
+        if reports and reports[-1]['text'] == text:
+            return
+        notice = job.get('announcement') or {}
+        if not news and notice.get('interim') and notice.get('state') == 'pending' and job.get('interim_news'):
+            return  # a report nobody has heard yet says more than "nothing new"
+        reports.append({'text': text, 'at': time.time(), 'offered': False, 'news': news})
+        del reports[:-MAX_INTERIM_REPORTS]
+        # news False: the worker said nothing in time and the harness reports only that it still runs.
+        # That never replaces what the worker last found, which stays under "interim".
+        if news or not job.get('interim'):
+            job['interim'] = text
+        job.update(interim_news=news, interim_at=time.time())
+        if job.get('announce', True):
+            # This notice may replace one whose offer is still being said. If that offer carried the
+            # worker's own report, an interruption must bring the report back, not just "nothing new".
+            unheard = bool(notice.get('interim') and (notice.get('news') if notice.get('state') == 'offered'
+                                                      else notice.get('state') == 'pending' and notice.get('unheard')))
+            job['announcement'] = {'state': 'pending', 'attempt': notice.get('attempt', 0),
+                                   'order': self._next_order(), 'interim': True, 'unheard': unheard and not news}
+
+    @staticmethod
+    def _withdraw_interim(job):
+        for key in ('interim', 'interim_news', 'interim_at', 'interim_reports'):
+            job.pop(key, None)
+        if (job.get('announcement') or {}).get('interim'):
+            # Preserve the attempt number so a later announcement cannot reuse it.
+            job['announcement']['state'] = 'withdrawn'
+
     def _record(self, job):
         record = {k: v for k, v in job.items() if k not in ('snapshot', 'artifact')}
         if job.get('artifact'):
@@ -103,9 +147,13 @@ class TaskCenter:
         job['snapshot_file'] = str(path)
 
     def pending_announcements(self):
+        def waiting(job):
+            notice = job.get('announcement', {})
+            # An interim report is news only while its task still runs; the result supersedes it.
+            return notice.get('state') == 'pending' and (
+                not notice.get('interim') or (job['status'] == 'running' and not job.get('updates_closed')))
         return [self.status(job['task_id']) for job in sorted(
-            (j for j in self.jobs.values() if j.get('announcement', {}).get('state') == 'pending'),
-            key=lambda j: j['announcement']['order'])]
+            (j for j in self.jobs.values() if waiting(j)), key=lambda j: j['announcement']['order'])]
 
     def mark_output_origin(self, task_id):
         self.jobs[task_id]['zoom_output_origin'] = 'addressed_turn'
@@ -123,6 +171,7 @@ class TaskCenter:
             revision = job.get('revision', 0)
             if job.get('superseded_revision') != revision:
                 job['superseded_revision'] = revision
+                self._withdraw_interim(job)
                 self._save(job)
 
     def offer_announcements(self, task_ids):
@@ -133,6 +182,10 @@ class TaskCenter:
             if notice['state'] != 'pending':
                 continue
             notice.update(state='offered', attempt=notice['attempt'] + 1)
+            if notice.get('interim'):
+                notice['news'] = job.get('interim_news', True) is not False
+            for report in job.get('interim_reports', []):
+                report['offered'] = True  # the voice has it now; the result should add to it, not repeat it
             self._save(job)
             offers.append({'task_id': task_id, 'attempt': notice['attempt']})
         return offers
@@ -144,6 +197,12 @@ class TaskCenter:
             notice = job.get('announcement', {})
             if notice.get('state') == 'offered' and notice['attempt'] == offer['attempt']:
                 notice['state'] = 'pending'
+                self._save(job)
+            elif (notice.get('state') == 'pending' and notice.get('interim') and notice['attempt'] == offer['attempt']
+                  and job.get('interim_news') is False and notice.get('unheard')):
+                # Word that nothing is new replaced the notice while this offer was being said. The offer
+                # carried the worker's own report and nobody heard it, so that report is news again.
+                job['interim_news'] = True
                 self._save(job)
 
     def confirm_announcement(self, task_id, attempt):
@@ -159,17 +218,20 @@ class TaskCenter:
                       basis='explicit_human_confirmation')
         return True
 
-    def submit(self, request, artifact_title=None, access='full', announce=True, model=None):
+    def submit(self, request, artifact_title=None, access='full', announce=True, model=None, accounts=False):
         """access 'full' is the normal worker; 'research' may only read, look things up and write in its
         own task folder. announce=False keeps the result out of the voice model's automatic
         announcements. model picks this task's model on a worker that supports it (supports_model);
-        other workers run their own model and the choice is only recorded."""
+        other workers run their own model and the choice is only recorded. accounts=True lets a full-access
+        worker use the owner's connected accounts and personal settings; otherwise it starts clean."""
         if self.closing:
             return {'error': 'task_center_closed'}
         if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 80):
             return {'error': 'invalid_model'}
         if access not in ('full', 'research'):
             return {'error': 'invalid_access'}
+        if type(accounts) is not bool:
+            return {'error': 'invalid_accounts'}
         if access == 'research' and not getattr(self.worker, 'supports_access', False):
             return {'error': 'research_access_unsupported'}
         if not isinstance(request, str) or not request.strip() or len(request) > 8000:
@@ -183,6 +245,9 @@ class TaskCenter:
         job = {'task_id': task_id, 'request': request, 'artifact_title': artifact_title,
                'status': 'queued', 'created_at': time.time(), 'access': access, 'announce': bool(announce),
                'requested_model': model,
+               # The owner's own accounts (mail, calendar, Drive...) only when asked for, and never
+               # with research access, which has no integrations at all.
+               'accounts': accounts and access == 'full',
                'transcript_records': len(snapshot), 'snapshot': snapshot,
                'context_note': 'All finalized transcript available at delegation; newer speech is not included. '
                                'The request also carries speech heard directly by Realtime.'}
@@ -227,11 +292,22 @@ class TaskCenter:
                        model=chosen or getattr(self.worker, 'model', None))
             self._save(job)
             def progress(**fields):
+                interim, news = fields.pop('interim', None), fields.pop('interim_news', True) is not False
+                revision = job.get('revision', 0)
+                current = (fields.pop('interim_revision', None) in (None, revision)
+                           and job.get('superseded_revision') != revision)
+                closed = job.get('updates_closed')  # read before this update: a result ends the reports
                 job.update(**fields, progress_at=time.time())
+                # Only a report about the request as it stands now, from a worker that has not returned.
+                if isinstance(interim, str) and interim.strip() and job['status'] == 'running' and current \
+                        and not closed and not job.get('updates_closed'):
+                    self._interim(job, interim.strip()[:MAX_INTERIM_CHARS], news)
                 self._save(job)
             extra = {'access': job.get('access', 'full')} if getattr(self.worker, 'supports_access', False) else {}
             if chosen:
                 extra['model'] = chosen
+            if job.get('accounts') and getattr(self.worker, 'supports_accounts', False):
+                extra['accounts'] = True
             if getattr(self.worker, 'supports_updates', False):
                 result = await self.worker.run_with_progress(
                     job['request'], job['snapshot'], progress, updates=self.updates[job['task_id']],
@@ -276,10 +352,12 @@ class TaskCenter:
             status['artifact'] = {'source_path': job['artifact']['source_path']}
         return json.loads(json.dumps(status))
 
-    def update(self, task_id, request):
+    def update(self, task_id, request, accounts=False):
         job = self.jobs.get(task_id)
         if not job:
             return {'error': 'unknown_task'}
+        if type(accounts) is not bool:
+            return {'error': 'invalid_accounts'}
         if job.get('updates_closed'):
             return {'error': 'task_already_finishing', 'status': job['status'],
                     'note': 'The worker already returned its result. This request was not changed.'}
@@ -290,6 +368,14 @@ class TaskCenter:
                     'note': 'This request was not changed. Do not claim the running action was redirected.'}
         if not isinstance(request, str) or not request.strip() or len(request) > 8000:
             return {'error': 'invalid_request'}
+        # Only a worker that enforces the flag starts without the accounts; others just record it.
+        gains_accounts = (accounts and not job.get('accounts') and job.get('access') == 'full'
+                          and getattr(self.worker, 'supports_accounts', False))
+        if gains_accounts and job['status'] != 'queued':
+            # A running worker's tools are fixed at launch; it cannot gain the owner's accounts.
+            return {'error': 'accounts_need_new_task', 'status': job['status'],
+                    'note': "This task started without the user's accounts and cannot gain them. If they are "
+                            'needed, cancel it and delegate a new task with the complete request and needs_accounts.'}
         # Stage the new revision on disk first: if that fails, neither the job nor the worker changes.
         staged = {'task_id': task_id, 'revision': job.get('revision', 0) + 1, 'snapshot': self.ledger.snapshot()}
         try:
@@ -298,9 +384,12 @@ class TaskCenter:
             return {'error': 'persist_failed'}
         job.setdefault('request_history', []).append({'request': job['request'],
                                                      'revision': job.get('revision', 0)})
+        if gains_accounts:
+            job['accounts'] = True  # still queued: the worker starts with them
         job.update(request=request, snapshot=staged['snapshot'], snapshot_file=staged['snapshot_file'],
                    transcript_records=len(self.ledger.records), updated_at=time.time(),
                    revision=staged['revision'])
+        self._withdraw_interim(job)
         if running_update:
             self.updates[task_id].put_nowait((request, job['snapshot'], job['revision']))
             job.update(update_delivery='pending',

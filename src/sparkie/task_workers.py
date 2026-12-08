@@ -143,7 +143,7 @@ class CodexTaskWorker:
 def configured_task_worker():
     backend = os.getenv('SPARKIE_TASK_BACKEND') or 'claude'
     if backend == 'claude':
-        from .claude_worker import ClaudeTaskWorker
+        from .claude_worker import DEFAULT_TASK_EFFORT, DEFAULT_TASK_MODEL, ClaudeTaskWorker
         # No limit by default (owner's choice, 2026-12-02); SPARKIE_TASK_CONCURRENCY sets one if wanted.
         raw = os.getenv('SPARKIE_TASK_CONCURRENCY')
         parallel = None
@@ -151,7 +151,8 @@ def configured_task_worker():
             if not raw.isdigit() or int(raw) < 1:
                 raise ValueError('SPARKIE_TASK_CONCURRENCY must be a positive whole number, or unset for no limit')
             parallel = int(raw)
-        return ClaudeTaskWorker(model=os.getenv('CLAUDE_MODEL') or None, effort=os.getenv('CLAUDE_EFFORT') or None,
+        return ClaudeTaskWorker(model=os.getenv('CLAUDE_MODEL') or DEFAULT_TASK_MODEL,
+                                effort=os.getenv('CLAUDE_EFFORT') or DEFAULT_TASK_EFFORT,
                                 max_parallel=parallel)
     if backend == 'codex':
         return CodexTaskWorker(model=os.getenv('CODEX_MODEL') or 'gpt-5.6-terra')

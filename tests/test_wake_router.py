@@ -424,7 +424,7 @@ class SemanticWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.creates(), 0)
         await self.activity('stopped')
         self.assertEqual(self.creates(), 1)
-        texts = [m['item']['content'][0]['text'] for m in self.sent
+        texts = [json.loads(m['item']['content'][0]['text'])['text'] for m in self.sent
                  if m['type'] == 'conversation.item.create' and m['item']['role'] == 'user']
         self.assertEqual(texts, [sentence])
 

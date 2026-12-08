@@ -26,6 +26,7 @@ import time
 from typing import Callable
 
 from .items import CLOSED, ItemError, _text
+from .names import alias_note
 
 
 MAX_ACTIONS = 20
@@ -36,7 +37,7 @@ MAX_TASK_SUMMARY = 1000
 MODES = ('shadow', 'work')
 LIST_ACTIONS = ('open', 'update', 'close')
 WORK_ACTIONS = ('spawn_worker', 'message_worker', 'cancel_worker', 'speak')
-WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model'},
+WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model', 'accounts'},
                'message_worker': {'action', 'item', 'message'},
                'cancel_worker': {'action', 'item'},
                'speak': {'action', 'item', 'message', 'kind'}}
@@ -110,7 +111,8 @@ SHADOW_MODE = 'Current mode: shadow. You cannot start work or speak yet. Only ke
 WORK_MODE = """Current mode: work. You can also start background workers and ask Sparkie's voice to speak.
 A worker is a capable agent. It cannot hear the meeting; it only gets your brief and a copy of the
 transcript. For an item someone asked Sparkie to do, or one where Sparkie offered and the room
-accepted, the worker has full tools: web research, files, code, and its configured integrations.
+accepted, the worker has full tools: web research, files and code; add "accounts": true only when
+the work needs the owner's own connected accounts (their mail, calendar, Drive files or chat).
 For any other item it has research access only: it can read, search the web and write files in its
 own task folder, but it cannot run commands or use integrations.
 - Requests addressed to Sparkie (origin "asked") are started by Sparkie's voice, never by you: it
@@ -125,6 +127,15 @@ own task folder, but it cannot run commands or use integrations.
 - An item has at most one worker. When the request changes while its worker runs, send the complete
   revised brief with message_worker. When the room no longer wants it, use cancel_worker and close or
   update the item. Each item shows its worker under "task"; you are woken when a worker finishes.
+  A worker still running may send an interim report, shown under "task" as "interim": where it stands so
+  far, often an estimate. For a worker you started, pass it on with speak kind "result" when the room is
+  waiting on it, in a sentence or two and as preliminary; say the final result when it comes only where
+  it adds to or changes what was said. When a worker has nothing new to report ("interim_news": false),
+  that is worth a few words if the room has been waiting in silence, so people know the work is still
+  going on.
+  A worker you started without the owner's accounts (its "task" has no "accounts": true) cannot gain
+  them: if a revision needs them, cancel it and spawn a new one with "accounts": true. Workers for
+  requests Sparkie's voice started are restarted by the voice, not by you.
 - Starting a worker sets the item's owner to Sparkie and its status to in_progress. When a worker
   completes, record the result in a note and close the item if the need is met. An "artifact_error"
   under "task" means the document it made could not be published.
@@ -140,7 +151,7 @@ own task folder, but it cannot run commands or use integrations.
 
 WORK_ACTION_FORMATS = """
 {"action": "spawn_worker", "item": "<item id>", "title": "<short deliverable name>", "brief": "<self-contained brief>",
- optional "model": "haiku" | "sonnet" | "opus" | "fable"}
+ optional "model": "haiku" | "sonnet" | "opus" | "fable", optional "accounts": true}
 {"action": "message_worker", "item": "<item id>", "message": "<complete revised brief>"}
 {"action": "cancel_worker", "item": "<item id>"}
 {"action": "speak", "item": "<item id>", "kind": {speech_kinds}, "message": "<what Sparkie should tell the room>"}"""
@@ -157,12 +168,12 @@ QUIET_START = """- Start a worker yourself only for a noticed item where Sparkie
 PROACTIVE_SPEAK = """- Use speak to have Sparkie say something to the room unprompted: the result of a worker you started,
   an offer to help ("offer"), a short question, a fact the room is missing, or a correction of something
   Sparkie said that is wrong ("correction"). Speak only when it clearly helps now; silence is the default."""
-LIMITED_SPEAK = """- Use speak only for three things: the result of a worker you started ("result"); a correction
+LIMITED_SPEAK = """- Use speak only for three things: the result or interim report of a worker you started ("result"); a correction
   ("correction") when something Sparkie said is clearly wrong, such as a miscalculated number, a misheard
   name or a claim a finished result contradicts; or, now and then, an offer to help ("offer"), at most one
   every five minutes and only when it would clearly help. Do not ask questions or add facts unprompted;
   silence is the default."""
-QUIET_SPEAK = """- Use speak only for two things: the result of a worker you started ("result"), or a correction
+QUIET_SPEAK = """- Use speak only for two things: the result or interim report of a worker you started ("result"), or a correction
   ("correction") when something Sparkie said is clearly wrong, such as a miscalculated number, a misheard
   name or a claim a finished result contradicts. Do not offer help, ask questions or add facts unprompted;
   silence is the default."""
@@ -175,8 +186,9 @@ def instructions_for(mode, initiative='limited'):
     speak = {'quiet': QUIET_SPEAK, 'limited': LIMITED_SPEAK, 'full': PROACTIVE_SPEAK}[initiative]
     work_mode = WORK_MODE.replace('{start_rule}', start).replace('{speak_rule}', speak)
     formats = WORK_ACTION_FORMATS.replace('{speech_kinds}', ' | '.join(f'"{k}"' for k in kinds))
+    note = alias_note()
     return INSTRUCTIONS.replace('{mode}', work_mode if work else SHADOW_MODE).replace(
-        '{work_actions}', formats if work else '')
+        '{work_actions}', formats if work else '') + ('\n' + note.strip() if note else '')
 
 
 def _normalized(text):
@@ -423,6 +435,8 @@ class Dispatcher:
         self.seen_revisions = {task_id: record.get('revision') for task_id, record in self.task_records.items()}
         visible = self._visible_items()
         self.seen_items = {item['id'] for item in visible}
+        self.seen_reports = {item['id']: self._report_basis(item['task'])
+                             for item in visible if item.get('task')}
         request = DispatchRequest(
             instructions=self.instructions, transcript=self.transcript.render(1, upto),
             new_from=first, new_to=upto, new_lines=self.transcript.render(first, upto),
@@ -584,9 +598,14 @@ class Dispatcher:
                 access = self._access(item)
                 if self.initiative != 'full' and item['origin'] != 'asked' and not self._requested(item):
                     access = 'research'  # an older yes never covers a newer, unanswered offer
+                accounts = action.get('accounts', False)
+                if type(accounts) is not bool:
+                    raise ItemError('invalid_accounts')
                 # Submit and the memory link below run with no await between them, so no other
                 # action can see this item without its worker.
                 extra = {} if model is None else {'model': model}
+                if accounts and access == 'full':
+                    extra['accounts'] = True  # research access never gets the owner's accounts
                 result = self._tasks_call(self.tasks.submit, brief, artifact_title=title, access=access,
                                           announce=False, **extra)
                 task_id = result['task_id']
@@ -594,7 +613,8 @@ class Dispatcher:
                 self.item_tasks[item_id] = task_id
                 self.task_records[task_id] = {}
                 self._link(item_id, task_id, task_id=task_id, status=result.get('status', 'queued'), title=title,
-                           brief=brief, revision=0, access=access, model=model or 'default', started_at_line=upto)
+                           brief=brief, revision=0, access=access, model=model or 'default', started_at_line=upto,
+                           **({'accounts': True} if extra.get('accounts') else {}))
                 if item['owner'] != 'sparkie' or item['status'] != 'in_progress':
                     owner = self.items.apply({'action': 'update', 'id': item_id, 'owner': 'sparkie',
                                               'status': 'in_progress'}, upto)
@@ -629,7 +649,7 @@ class Dispatcher:
         self.emit('dispatcher_work', action=kind, item_id=item_id, task_id=task_id)
         return {'ok': True, 'id': item_id, 'task_id': task_id}
 
-    def handoff(self, request, artifact_title=None):
+    def handoff(self, request, artifact_title=None, accounts=False):
         """Sparkie's voice delegated a request. Start its worker here and open an asked item for it,
         so the dispatcher sees the work at once. Only this path starts work for direct requests.
 
@@ -640,6 +660,8 @@ class Dispatcher:
         if self.work_stopped:
             return {'error': 'session_ending'}
         kwargs = {} if artifact_title is None else {'artifact_title': artifact_title}
+        if accounts:
+            kwargs['accounts'] = accounts
         result = self.tasks.submit(request, **kwargs)  # the voice reports its own results, as before
         if not isinstance(result, dict) or result.get('error'):
             return result
@@ -832,9 +854,15 @@ class Dispatcher:
             raise ItemError('invalid_kind')
         item_id = item['id']
         task_id = self.item_tasks.get(item_id) if kind == 'result' else None
-        if kind == 'result' and (task_id is not None or self.initiative != 'full') and (
-                self.task_records.get(task_id, {}).get('status') != 'completed'):
-            raise ItemError('no_worker_result')  # only the finished result of a worker this dispatcher started
+        report = self._report_basis(self.task_records.get(task_id, {}))
+        if kind == 'result':
+            seen = getattr(self, 'seen_reports', {}).get(item_id)
+            if seen and seen[0] == 'running' and seen != report:
+                raise ItemError('superseded')
+            status, interim, _ = report
+            if (task_id is not None or self.initiative != 'full') and not (
+                    status == 'completed' or (status == 'running' and interim)):
+                raise ItemError('no_worker_result')
         if kind == 'correction' and not any(line['kind'] == 'sparkie' for line in self.transcript.lines):
             raise ItemError('nothing_to_correct')
         if len(self.transcript) > upto:
@@ -864,7 +892,8 @@ class Dispatcher:
         self.speech_serial += 1
         request = SpeechRequest(f's{self.speech_serial}', item_id, message, kind, now + SPEECH_EXPIRY_SECONDS,
                                 check=None, done=None)
-        request.check = lambda: self._delivery_check(request, task_id)
+        basis = report if report[0] == 'running' else None
+        request.check = lambda: self._delivery_check(request, task_id, basis)
         request.done = lambda status, reason=None: self._speech_done(request, status, reason)
         try:
             accepted = self.voice.queue_speech(request)
@@ -876,7 +905,11 @@ class Dispatcher:
         self._set_speech(request, 'queued')
         self.emit('dispatcher_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind)
 
-    def _delivery_check(self, request, task_id):
+    @staticmethod
+    def _report_basis(task):
+        return task.get('status'), task.get('interim'), task.get('revision')
+
+    def _delivery_check(self, request, task_id, basis):
         """The voice asks right before it talks: None to go, 'wait' for not yet, else a reason to drop."""
         if self.pending_speech is not request:
             return 'withdrawn'
@@ -889,6 +922,8 @@ class Dispatcher:
             return reason
         if task_id is not None and self.item_tasks.get(request.item_id) != task_id:
             return 'worker_result_superseded'
+        if basis is not None and self._report_basis(self.task_records.get(task_id, {})) != basis:
+            return 'superseded'  # the worker has reported again, been revised or finished
         if self._offer_too_soon(request.kind):
             return 'offer_too_soon'
         if not self.idle:
@@ -953,7 +988,25 @@ class Dispatcher:
             if item_id is None:
                 return
             status = job.get('status')
-            previous = self.task_records.get(task_id, {}).get('status')
+            record = self.task_records.get(task_id, {})
+            previous = record.get('status')
+            interim, reported_at = job.get('interim'), job.get('interim_at')
+            if status == 'running' and previous not in FINISHED_TASK and record.get('interim') and not interim:
+                # The request was revised: what the worker reported so far is about the old one.
+                for key in ('interim', 'interim_at', 'interim_news'):
+                    record.pop(key, None)
+                self._link(item_id, task_id, status=status)
+            if status == 'running' and previous not in FINISHED_TASK and isinstance(interim, str) and \
+                    (interim, reported_at) != (record.get('interim'), record.get('interim_at')):
+                # Where the work stands so far. The voice reports it for requests it started; for work
+                # this dispatcher started, the dispatcher decides whether the room should hear it.
+                news = job.get('interim_news', True) is not False
+                self._link(item_id, task_id, status=status, interim=interim[:MAX_TASK_SUMMARY], interim_at=reported_at,
+                           interim_news=news)
+                if self.item_tasks.get(item_id) == task_id and record.get('started_by') != 'voice' and not self.closed:
+                    self.poke(f'the worker for item {item_id} sent an interim report' if news else
+                              f'the worker for item {item_id} is still working and has nothing new to report')
+                return
             if status == previous or previous in FINISHED_TASK:
                 return  # progress updates are not item changes, and a finished task stays finished
             current = self.item_tasks.get(item_id) == task_id
@@ -988,8 +1041,10 @@ class Dispatcher:
             if speech:
                 entry['speech'] = {k: v for k, v in speech.items() if k != 'request_id'}
             if task:
-                entry['task'] = {k: task[k] for k in ('status', 'title', 'access', 'model', 'brief', 'revision',
-                                                      'summary', 'error', 'artifact', 'artifact_error') if k in task}
+                entry['task'] = {k: task[k] for k in ('status', 'title', 'access', 'accounts', 'model', 'brief',
+                                                      'revision', 'interim', 'interim_news', 'summary', 'error', 'artifact',
+                                                      'artifact_error')
+                                 if k in task}
             if self.initiative == 'limited' and item['status'] not in CLOSED:
                 entry['open_for_s'] = round(self._open_for(item))
             visible.append(entry)
@@ -1033,11 +1088,11 @@ class VoiceTasks:
     def __init__(self, center, dispatcher):
         self.center, self.dispatcher = center, dispatcher
 
-    def submit(self, request, artifact_title=None):
-        return self.dispatcher.handoff(request, artifact_title)
+    def submit(self, request, artifact_title=None, accounts=False):
+        return self.dispatcher.handoff(request, artifact_title, accounts)
 
-    def update(self, task_id, request):
-        result = self.center.update(task_id, request)
+    def update(self, task_id, request, accounts=False):
+        result = self.center.update(task_id, request, accounts) if accounts else self.center.update(task_id, request)
         if isinstance(result, dict) and not result.get('error'):
             try:
                 self.dispatcher.revised(task_id, request, result.get('revision'))

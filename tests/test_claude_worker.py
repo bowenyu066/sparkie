@@ -57,6 +57,9 @@ class FakeClaude:
     def tool(self, name):
         self.emit({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': name, 'input': {}}]}})
 
+    def say(self, text, **extra):
+        self.emit({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': text}]}, **extra})
+
     def result(self, text, **extra):
         self.emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text,
                    'usage': {'input_tokens': 10, 'output_tokens': 5, 'server_tool_use': {}}, 'total_cost_usd': 0.01,
@@ -161,6 +164,7 @@ class ClaudeWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await task, 'Booked Hall A for Friday.')
         revised = self.spawned[0].messages[1]['message']['content']
         self.assertTrue(revised.startswith('The task was revised during the meeting.'))
+        self.assertIn('write a sparkie-interim block with it right away', revised)
         self.assertEqual(payload(self.spawned[0].messages[1])['request'], 'Book Hall A for Friday')
         delivered = [p for p in self.progress if p.get('update_delivery') == 'delivered']
         self.assertEqual(delivered[0]['applied_revision'], 1)
@@ -199,6 +203,244 @@ class ClaudeWorkerTests(unittest.IsolatedAsyncioTestCase):
         result = await worker.run_with_progress('Book it', [], self.record, updates=updates)
         self.assertEqual(result, 'Booked and told Ann.')
         self.assertEqual(len(self.spawned[0].messages), 2)
+
+    def interims(self):
+        return [p['interim'] for p in self.progress if 'interim' in p]
+
+    async def test_interim_report_reaches_the_room_while_the_worker_continues(self):
+        def behaviour(process, message):
+            process.ack(message)
+            process.tool('WebSearch')
+            process.say('Looking.\n```sparkie-interim\nAbout 2,000 yuan each,\nan estimate. Still checking fares.\n```')
+            # A helper agent's text is not a report from this worker.
+            process.say('```sparkie-interim\nfrom a helper\n```', parent_tool_use_id='toolu_1')
+            process.tool('WebFetch')
+            process.result('```sparkie-interim\nAbout 2,000 yuan each.\n```\nThe fare is 2,180 yuan.\n\n'
+                           'Source: airline site.\n`sparkie-status: confirmed`\n')
+
+        result = await self.make(behaviour).run_with_progress('Fares?', [], self.record)
+        self.assertEqual(result, 'The fare is 2,180 yuan.\n\nSource: airline site.')
+        self.assertEqual(self.interims(), ['About 2,000 yuan each, an estimate. Still checking fares.'])
+        self.assertEqual(self.progress[-1]['result_status'], 'confirmed')
+        self.assertEqual(len(self.spawned[0].messages), 1)
+
+    async def test_silent_worker_gets_a_time_check_that_is_not_a_revision(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 1:
+                process.tool('WebSearch')
+            else:
+                process.say('```sparkie-interim\nNothing firm yet.\n```')
+                process.result('Hall A seats 200.\nsparkie-status: confirmed')
+
+        worker = self.make(behaviour, first_report=0.02, next_report=30, report_grace=30)
+        result = await worker.run_with_progress('Capacity?', [], self.record)
+        self.assertEqual(result, 'Hall A seats 200.')
+        check = self.spawned[0].messages[1]['message']['content']
+        self.assertTrue(check.startswith('Time check from Sparkie (not a change to the task)'))
+        self.assertIn('since it started', check)
+        self.assertEqual([p['time_checks'] for p in self.progress if 'time_checks' in p], [1])
+        self.assertFalse([p for p in self.progress if 'applied_revision' in p or 'update_delivery' in p])
+        self.assertEqual(self.interims(), ['Nothing firm yet.'])
+
+    async def test_time_checks_repeat_and_stop_at_the_limit(self):
+        from sparkie import claude_worker
+
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 4:
+                process.result('Done.')
+
+        worker = self.make(behaviour, first_report=0.01, next_report=0.01, report_grace=0)
+        with mock.patch.object(claude_worker, 'MAX_TIME_CHECKS', 3):
+            self.assertEqual(await worker.run_with_progress('Slow task', [], self.record), 'Done.')
+        self.assertEqual([p['time_checks'] for p in self.progress if 'time_checks' in p], [1, 2, 3])
+        self.assertEqual(self.interims(), [])
+
+    async def test_the_room_is_told_when_a_time_check_goes_unanswered(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 1:
+                process.tool('Agent')
+                asyncio.get_running_loop().call_later(0.12, process.result, 'Found it.')
+
+        worker = self.make(behaviour, first_report=0.02, next_report=30, report_grace=0.03)
+        self.assertEqual(await worker.run_with_progress('Long step', [], self.record), 'Found it.')
+        told = [p for p in self.progress if 'interim' in p]
+        self.assertEqual(len(told), 1)
+        self.assertIs(told[0]['interim_news'], False)
+        self.assertTrue(told[0]['interim'].startswith('No result to report yet'))
+        self.assertIn('running a helper agent', told[0]['interim'])
+
+    async def test_an_answered_time_check_needs_no_word_from_the_harness(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 2:
+                process.say('```sparkie-interim\nRoughly 40 so far.\n```')
+                asyncio.get_running_loop().call_later(0.1, process.result, 'Exactly 42.')
+
+        worker = self.make(behaviour, first_report=0.02, next_report=30, report_grace=0.03)
+        self.assertEqual(await worker.run_with_progress('Count', [], self.record), 'Exactly 42.')
+        self.assertEqual(self.interims(), ['Roughly 40 so far.'])
+
+    async def test_provisional_answer_is_an_interim_and_the_worker_keeps_going(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 1:
+                process.result('Probably about 2,000 yuan,\nan estimate.\n\n- snippet only\n\nsparkie-status: provisional')
+            else:
+                process.result('Confirmed: 2,180 yuan on the airline site.\nsparkie-status: confirmed')
+
+        result = await self.make(behaviour).run_with_progress('Fares?', [], self.record)
+        self.assertEqual(result, 'Confirmed: 2,180 yuan on the airline site.')
+        self.assertEqual(self.interims(), ['Probably about 2,000 yuan, an estimate.'])
+        follow_up = self.spawned[0].messages[1]['message']['content']
+        self.assertTrue(follow_up.startswith('Your answer is provisional'))
+        closed = [p for p in self.progress if p.get('updates_closed')]
+        self.assertEqual([p['result_status'] for p in closed], ['confirmed'])
+
+    async def test_provisional_answer_right_after_an_interim_report_is_not_reported_again(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 1:
+                process.say('```sparkie-interim\nAbout 2,000 yuan, an estimate.\n```')
+                process.result('Still about 2,000 yuan.\nsparkie-status: provisional')
+            else:
+                process.result('Confirmed: 2,180 yuan.\nsparkie-status: confirmed')
+
+        result = await self.make(behaviour).run_with_progress('Fares?', [], self.record)
+        self.assertEqual(result, 'Confirmed: 2,180 yuan.')
+        self.assertEqual(self.interims(), ['About 2,000 yuan, an estimate.'])
+        self.assertEqual(len(self.spawned[0].messages), 2)
+
+    async def test_provisional_answer_long_after_the_last_report_is_passed_on_despite_a_time_check(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 1:
+                process.say('```sparkie-interim\nAbout 2,000 yuan, an estimate.\n```')
+            elif len(process.messages) == 2:  # the time check, long after that report
+                process.result('Now about 2,150 yuan.\nsparkie-status: provisional')
+            else:
+                process.result('Confirmed: 2,180 yuan.')
+
+        worker = self.make(behaviour, first_report=0.05, next_report=0.05, report_grace=0)
+        self.assertEqual(await worker.run_with_progress('Fares?', [], self.record), 'Confirmed: 2,180 yuan.')
+        self.assertEqual(self.interims(), ['About 2,000 yuan, an estimate.', 'Now about 2,150 yuan.'])
+
+    async def test_a_worker_is_asked_to_keep_going_only_once(self):
+        def behaviour(process, message):
+            process.ack(message)
+            process.result(f'Still an estimate, try {len(process.messages)}.\nsparkie-status: provisional')
+
+        result = await self.make(behaviour).run_with_progress('Fares?', [], self.record)
+        self.assertEqual(result, 'Still an estimate, try 2.')
+        self.assertEqual(len(self.spawned[0].messages), 2)
+        self.assertEqual(self.progress[-1]['result_status'], 'provisional')
+
+    async def test_turn_that_ends_on_an_interim_report_alone_is_not_the_result(self):
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 1:
+                process.say('```sparkie-interim\nAbout 40.\n```')
+                process.result('```sparkie-interim\nAbout 40.\n```')
+            else:
+                process.result('Exactly 42.')
+
+        result = await self.make(behaviour).run_with_progress('Count', [], self.record)
+        self.assertEqual(result, 'Exactly 42.')
+        self.assertEqual(self.interims(), ['About 40.'])
+
+    async def test_result_of_an_older_turn_does_not_answer_the_request_to_keep_going(self):
+        def behaviour(process, message):
+            if len(process.messages) == 1:
+                process.ack(message)
+                process.tool('WebSearch')
+            elif len(process.messages) == 2:
+                # The time check is still queued in the CLI when the first turn ends.
+                process.result('An estimate.\nsparkie-status: provisional')
+            else:
+                process.ack(process.messages[1])
+                process.result('```sparkie-interim\nStill an estimate.\n```')  # the time check's own turn
+                process.ack(message)
+                process.result('Confirmed value.\nsparkie-status: confirmed')
+
+        worker = self.make(behaviour, first_report=0.02, next_report=30, report_grace=0)
+        result = await worker.run_with_progress('Value?', [], self.record)
+        self.assertEqual(result, 'Confirmed value.')
+        self.assertEqual(len(self.spawned[0].messages), 3)
+
+    async def test_failure_of_an_older_turn_does_not_end_a_worker_asked_to_keep_going(self):
+        def behaviour(process, message):
+            if len(process.messages) == 1:
+                process.ack(message)
+                process.tool('WebSearch')
+            elif len(process.messages) == 2:
+                process.result('An estimate.\nsparkie-status: provisional')
+            else:
+                process.ack(process.messages[1])
+                process.emit({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True})
+                process.ack(message)
+                process.result('Confirmed value.')
+
+        worker = self.make(behaviour, first_report=0.02, next_report=30, report_grace=0)
+        self.assertEqual(await worker.run_with_progress('Value?', [], self.record), 'Confirmed value.')
+
+    async def test_reports_about_a_request_that_was_just_revised_are_not_passed_on(self):
+        updates = asyncio.Queue()
+
+        def behaviour(process, message):
+            if len(process.messages) == 1:
+                process.ack(message)
+            else:
+                # Still the old turn: the CLI has not read the revision yet.
+                process.say('```sparkie-interim\nHall A is about 200.\n```')
+                process.ack(message)
+                process.say('```sparkie-interim\nHall B is about 300.\n```')
+                process.result('Hall B seats 320.')
+
+        worker = self.make(behaviour)
+        task = asyncio.create_task(worker.run_with_progress('Hall A?', [], self.record, updates=updates))
+        await asyncio.sleep(0.01)
+        updates.put_nowait(('Hall B?', [], 1))
+        self.assertEqual(await task, 'Hall B seats 320.')
+        self.assertEqual([(p['interim'], p['interim_revision']) for p in self.progress if 'interim' in p],
+                         [('Hall B is about 300.', 1)])
+
+    async def test_a_revision_restarts_the_clock_for_the_first_report(self):
+        updates = asyncio.Queue()
+
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 3:
+                process.result('Done.')
+
+        worker = self.make(behaviour, first_report=0.08, next_report=30, report_grace=0)
+        task = asyncio.create_task(worker.run_with_progress('Book A', [], self.record, updates=updates))
+        await asyncio.sleep(0.05)
+        updates.put_nowait(('Book B', [], 1))
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.spawned[0].messages), 2)  # no time check yet: the revision is 0.05 s old
+        self.assertEqual(await task, 'Done.')
+        check = self.spawned[0].messages[2]['message']['content']
+        self.assertTrue(check.startswith('Time check'))
+        self.assertIn('since it started', check)
+
+    async def test_a_revised_request_gets_its_time_checks_even_after_the_old_one_used_them_up(self):
+        from sparkie import claude_worker
+        updates = asyncio.Queue()
+
+        def behaviour(process, message):
+            process.ack(message)
+            if len(process.messages) == 2:
+                updates.put_nowait(('Book B', [], 1))  # the only time check of the old request was just sent
+            if len(process.messages) == 4:
+                process.result('Done.')
+
+        worker = self.make(behaviour, first_report=0.02, next_report=0.02, report_grace=0)
+        with mock.patch.object(claude_worker, 'MAX_TIME_CHECKS', 1):
+            self.assertEqual(await worker.run_with_progress('Book A', [], self.record, updates=updates), 'Done.')
+        kinds = [m['message']['content'][:10] for m in self.spawned[0].messages]
+        self.assertEqual(kinds, ['{"request"', 'Time check', 'The task w', 'Time check'])
 
     async def test_failures_have_fixed_codes_and_kill_the_process(self):
         cases = [
@@ -288,7 +530,18 @@ class ClaudeWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Bash', tools)
         self.assertIn('--strict-mcp-config', research)
         self.assertEqual(research[research.index('--setting-sources') + 1], '')  # no inherited allow rules
-        self.assertNotIn('--setting-sources', full)
+        # Full access starts clean too: no personal settings, no claude.ai connectors...
+        self.assertEqual(full[full.index('--setting-sources') + 1], '')
+        self.assertIn('--strict-mcp-config', full)
+        # ...unless the task needs the owner's accounts.
+        accounts = worker.command('full', None, None, True)
+        self.assertNotIn('--setting-sources', accounts)
+        self.assertNotIn('--strict-mcp-config', accounts)
+        self.assertEqual(accounts[accounts.index('--permission-mode') + 1], 'bypassPermissions')
+        # Research never gets them, whatever it asks.
+        research_accounts = worker.command('research', folder, None, True)
+        self.assertEqual(research_accounts[research_accounts.index('--setting-sources') + 1], '')
+        self.assertIn('--strict-mcp-config', research_accounts)
         # dontAsk refuses whatever the allow rules do not cover: writes only in the task's folder.
         self.assertEqual(research[research.index('--permission-mode') + 1], 'dontAsk')
         allowed = research[research.index('--allowedTools') + 1:research.index('--allowedTools') + 5]
@@ -299,6 +552,13 @@ class ClaudeWorkerTests(unittest.IsolatedAsyncioTestCase):
                 worker.command('research', bad)
         with self.assertRaises(ProviderError):
             worker.command('admin')
+
+    def test_no_worker_may_start_a_helper_agent_that_would_leave_it_deaf_to_time_checks(self):
+        worker = ClaudeTaskWorker(executable='/bin/claude', model='sonnet', effort='medium')
+        for command in (worker.command(), worker.command(accounts=True), worker.command('research', '/tmp/out')):
+            at = command.index('--disallowedTools')
+            self.assertEqual(command[at + 1:at + 3], ['Agent', 'Task'])
+            self.assertTrue(command[at + 3].startswith('--'), 'the list ends before the next flag')
 
     def test_a_task_can_choose_its_own_model(self):
         worker = ClaudeTaskWorker(executable='/bin/claude', model='sonnet')
@@ -402,6 +662,238 @@ class TaskCenterAccessTests(unittest.IsolatedAsyncioTestCase):
                               center.status(chosen)['requested_model']), ('completed', None, 'haiku'))
             self.assertEqual(center.submit('x', model='')['error'], 'invalid_model')
             await center.close()
+
+    async def test_accounts_reach_only_a_full_access_worker_that_supports_them(self):
+        import tempfile
+
+        class Worker:
+            backend, model, supports_access, supports_accounts = 'claude', None, True, True
+            def __init__(self):
+                self.calls = []
+            async def run_with_progress(self, request, transcript, progress, access='full', accounts=False):
+                self.calls.append((request, access, accounts))
+                return 'ok'
+
+        class PlainWorker:
+            backend, model = 'codex', None
+            async def run_with_progress(self, request, transcript, progress):
+                return 'ok'
+
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker()
+            center = self.center(directory, worker)
+            ids = [center.submit('read my inbox', accounts=True)['task_id'],
+                   center.submit('look it up', access='research', accounts=True)['task_id'],
+                   center.submit('public fact')['task_id']]
+            await asyncio.gather(*center.runners.values())
+            self.assertEqual(sorted(worker.calls), sorted([('read my inbox', 'full', True),
+                                                           ('look it up', 'research', False),
+                                                           ('public fact', 'full', False)]))
+            self.assertEqual([center.status(i)['accounts'] for i in ids], [True, False, False])
+            self.assertEqual(center.submit('x', accounts='yes')['error'], 'invalid_accounts')
+            await center.close()
+        with tempfile.TemporaryDirectory() as directory:
+            center = self.center(directory, PlainWorker())
+            task_id = center.submit('read my inbox', accounts=True)['task_id']
+            await asyncio.gather(*center.runners.values())
+            self.assertEqual(center.status(task_id)['status'], 'completed')  # its own setup; only recorded
+            await center.close()
+
+    async def test_a_running_task_cannot_gain_accounts_but_a_queued_one_can(self):
+        import tempfile
+
+        class Worker:
+            backend, model, supports_access, supports_accounts, supports_updates = 'claude', None, True, True, True
+            max_parallel = 1
+            def __init__(self):
+                self.release, self.calls = asyncio.Event(), []
+            async def run_with_progress(self, request, transcript, progress, *, updates=None, initial_revision=0,
+                                        access='full', accounts=False):
+                self.calls.append((request, accounts))
+                await self.release.wait()
+                return 'ok'
+
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker()
+            center = self.center(directory, worker)
+            running = center.submit('look up prices')['task_id']
+            queued = center.submit('summarise the thread')['task_id']
+            await asyncio.sleep(0.01)
+            refused = center.update(running, 'use the table in my Drive', accounts=True)
+            self.assertEqual(refused['error'], 'accounts_need_new_task')
+            self.assertEqual(center.status(running)['request'], 'look up prices')
+            self.assertFalse(center.update(queued, 'summarise my inbox thread', accounts=True).get('error'))
+            self.assertEqual(center.update(queued, 'x', accounts='yes')['error'], 'invalid_accounts')
+            worker.release.set()
+            await asyncio.gather(*center.runners.values())
+            self.assertEqual(worker.calls, [('look up prices', False), ('summarise my inbox thread', True)])
+            await center.close()
+
+    async def test_accounts_on_a_revision_are_only_recorded_by_workers_that_ignore_them(self):
+        import tempfile
+
+        class Worker:
+            backend, model, supports_updates = 'devin', None, True
+            def __init__(self):
+                self.release = asyncio.Event()
+            async def run_with_progress(self, request, transcript, progress, *, updates=None, initial_revision=0):
+                await self.release.wait()
+                return 'ok'
+
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker()
+            center = self.center(directory, worker)
+            task_id = center.submit('look up prices')['task_id']
+            await asyncio.sleep(0.01)
+            # A live revision still goes through: this backend cannot be restarted into more access anyway.
+            self.assertFalse(center.update(task_id, 'use my Drive table too', accounts=True).get('error'))
+            worker.release.set()
+            await asyncio.gather(*center.runners.values())
+            await center.close()
+
+    async def test_interim_reports_are_announced_until_the_result_replaces_them(self):
+        import tempfile
+
+        class Worker:
+            backend, model = 'claude', None
+            def __init__(self):
+                self.go = asyncio.Event()
+            async def run_with_progress(self, request, transcript, progress):
+                self.progress = progress
+                await self.go.wait()
+                progress(progress='Claude returned a result', updates_closed=True)
+                progress(interim='too late to matter')
+                return 'Confirmed: 2,180 yuan.'
+
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker()
+            center = self.center(directory, worker)
+            task_id = center.submit('Fares?')['task_id']
+            await asyncio.sleep(0.01)
+            self.assertEqual(center.pending_announcements(), [])
+            worker.progress(progress='Claude sent an interim report', interim='About 2,000 yuan, an estimate.')
+            worker.progress(interim='About 2,000 yuan, an estimate.')  # said twice, reported once
+            [waiting] = center.pending_announcements()
+            self.assertEqual((waiting['status'], waiting['interim'], waiting['interim_news']),
+                             ('running', 'About 2,000 yuan, an estimate.', True))
+            self.assertEqual(len(waiting['interim_reports']), 1)
+            [offer] = center.offer_announcements([task_id])
+            self.assertEqual(center.pending_announcements(), [])
+            self.assertTrue(center.status(task_id)['interim_reports'][0]['offered'])
+
+            # A word from the harness that nothing is new is announced too, without replacing the estimate.
+            worker.progress(interim='Nothing new since the last interim report.', interim_news=False)
+            [waiting] = center.pending_announcements()
+            self.assertEqual((waiting['interim'], waiting['interim_news']), ('About 2,000 yuan, an estimate.', False))
+            self.assertEqual([r['offered'] for r in waiting['interim_reports']], [True, False])
+            self.assertEqual([r['news'] for r in waiting['interim_reports']], [True, False])
+
+            worker.go.set()
+            await asyncio.sleep(0.05)
+            [waiting] = center.pending_announcements()
+            self.assertEqual((waiting['status'], waiting['result']), ('completed', 'Confirmed: 2,180 yuan.'))
+            self.assertNotIn('interim', waiting['announcement'])
+            self.assertEqual(waiting['interim'], 'About 2,000 yuan, an estimate.')
+            self.assertNotIn('interim_news', waiting, 'the result is news, whatever the last report was')
+            # Having been offered the interim report says nothing about the result.
+            self.assertFalse(center.confirm_announcement(task_id, offer['attempt']))
+            [final] = center.offer_announcements([task_id])
+            self.assertEqual(final['attempt'], offer['attempt'] + 1)
+            self.assertTrue(center.confirm_announcement(task_id, final['attempt']))
+            await center.close()
+
+    async def test_nothing_new_never_displaces_a_report_nobody_heard(self):
+        import tempfile
+
+        class Worker:
+            backend, model, supports_updates = 'claude', None, True
+            async def run_with_progress(self, request, transcript, progress, *, updates=None, initial_revision=0):
+                self.progress = progress
+                await asyncio.Future()
+
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker()
+            center = self.center(directory, worker)
+            task_id = center.submit('Fares to Osaka?')['task_id']
+            await asyncio.sleep(0.01)
+            worker.progress(interim='No result to report yet after about 60 seconds.', interim_news=False)
+            self.assertIs(center.pending_announcements()[0]['interim_news'], False)
+            worker.progress(interim='About 2,000 yuan, an estimate.', interim_revision=0)
+            worker.progress(interim='Nothing new since the last interim report.', interim_news=False)
+            [waiting] = center.pending_announcements()
+            self.assertEqual((waiting['interim'], waiting['interim_news']), ('About 2,000 yuan, an estimate.', True))
+            [offer] = center.offer_announcements([task_id])
+
+            # Word that nothing is new arrives while the estimate is being said, and the saying is cut off:
+            # the estimate is what still has to be heard.
+            worker.progress(interim='Nothing new since the last interim report (2).', interim_news=False)
+            self.assertIs(center.pending_announcements()[0]['interim_news'], False)
+            center.defer_announcements([offer])
+            [waiting] = center.pending_announcements()
+            self.assertEqual((waiting['interim'], waiting['interim_news']), ('About 2,000 yuan, an estimate.', True))
+            [offer] = center.offer_announcements([task_id])
+
+            # Heard this time. Two words of "nothing new" follow, the second while the first is being said:
+            # cutting that off must not bring the estimate back as news.
+            worker.progress(interim='Nothing new since the last interim report (3).', interim_news=False)
+            [quiet] = center.offer_announcements([task_id])
+            worker.progress(interim='Nothing new since the last interim report (4).', interim_news=False)
+            center.defer_announcements([quiet])
+            self.assertIs(center.pending_announcements()[0]['interim_news'], False)
+            worker.progress(interim='About 2,050 yuan, still an estimate.')
+            [offer] = center.offer_announcements([task_id])
+
+            # A revised request: reports about the old one are no longer news, heard or not.
+            self.assertNotIn('error', center.update(task_id, 'Fares to Tokyo?'))
+            status = center.status(task_id)
+            self.assertNotIn('interim', status)
+            self.assertNotIn('interim_reports', status)
+            self.assertEqual(center.pending_announcements(), [])
+            center.defer_announcements([offer])
+            self.assertEqual(center.pending_announcements(), [], 'the old offer cannot bring it back')
+            worker.progress(interim='Osaka is about 2,100 yuan.', interim_revision=0)  # the old turn, still talking
+            self.assertEqual(center.pending_announcements(), [])
+            worker.progress(interim='Tokyo is about 2,400 yuan, an estimate.', interim_revision=1)
+            [waiting] = center.pending_announcements()
+            self.assertEqual(waiting['interim'], 'Tokyo is about 2,400 yuan, an estimate.')
+            [second] = center.offer_announcements([task_id])
+            self.assertGreater(second['attempt'], offer['attempt'])
+            self.assertFalse(center.confirm_announcement(task_id, offer['attempt']))
+            await center.close()
+
+    async def test_an_unheard_interim_report_is_dropped_once_the_worker_returned(self):
+        import tempfile
+
+        class Worker:
+            backend, model = 'claude', None
+            def __init__(self):
+                self.go = asyncio.Event()
+            async def run_with_progress(self, request, transcript, progress):
+                progress(interim='About 40.')
+                progress(progress='Claude returned a result', updates_closed=True)
+                await self.go.wait()
+                return 'Exactly 42.'
+
+        with tempfile.TemporaryDirectory() as directory:
+            worker = Worker()
+            center = self.center(directory, worker)
+            task_id = center.submit('Count', announce=True)['task_id']
+            quiet_id = center.submit('Count quietly', access='full', announce=False)['task_id']
+            await asyncio.sleep(0.01)
+            self.assertEqual(center.pending_announcements(), [], 'the result is about to replace it')
+            worker.go.set()
+            await asyncio.sleep(0.05)
+            # Work the voice does not announce keeps its reports for whoever started it, and queues nothing.
+            self.assertEqual(center.status(quiet_id)['interim'], 'About 40.')
+            self.assertNotIn('announcement', center.status(quiet_id))
+            self.assertEqual([j['task_id'] for j in center.pending_announcements()], [task_id])
+            await center.close()
+
+    def test_worker_is_told_the_meeting_is_waiting(self):
+        from sparkie.claude_worker import WORKER_INSTRUCTIONS
+        self.assertIn('The meeting is waiting for you', WORKER_INSTRUCTIONS)
+        for part in ('within 30 to 60 seconds', 'sparkie-interim', 'sparkie-status: provisional', 'is not done'):
+            self.assertIn(part, WORKER_INSTRUCTIONS)
 
     async def test_research_is_refused_when_the_worker_cannot_enforce_it(self):
         import tempfile

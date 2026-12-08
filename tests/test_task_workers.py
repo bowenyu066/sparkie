@@ -72,8 +72,10 @@ class ConfigurationTests(unittest.TestCase):
     def test_default_and_explicit_backend_models(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsInstance(configured_task_worker(), ClaudeTaskWorker)
-            with patch.dict(os.environ, {'CLAUDE_MODEL': 'sonnet', 'CLAUDE_EFFORT': 'low'}):
-                self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('sonnet', 'low'))
+            # Meeting work defaults to a fast model at medium effort, never the owner's personal settings.
+            self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('sonnet', 'medium'))
+            with patch.dict(os.environ, {'CLAUDE_MODEL': 'opus', 'CLAUDE_EFFORT': 'low'}):
+                self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('opus', 'low'))
             self.assertIsNone(configured_task_worker().max_parallel)
             with patch.dict(os.environ, {'SPARKIE_TASK_CONCURRENCY': '20'}):
                 self.assertEqual(configured_task_worker().max_parallel, 20)

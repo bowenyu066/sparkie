@@ -65,6 +65,31 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
         await self.delta('old', 'old-audio')
         await asyncio.wait_for(self.bridge.entered.wait(), 1)
 
+    async def test_discussion_lines_tell_the_voice_model_who_spoke(self):
+        from sparkie.realtime import discussion_line, session_config, speaker_label
+        record = dict(meeting_id='m', is_final=True, source='human', speaker_id='zoom:10')
+        await self.agent.human_transcript(dict(record, event_id='a', text='It is a raging bull.', speaker='Rose'))
+        # Zoom gave no display name: the meeting falls back to the internal id, which is not a name.
+        await self.agent.human_transcript(dict(record, event_id='b', text='Decision: postpone', speaker='zoom:10'))
+        lines = [json.loads(m['item']['content'][0]['text']) for m in self.sent
+                 if m['type'] == 'conversation.item.create' and m['item']['role'] == 'user']
+        self.assertEqual(lines, [{'speaker': 'Rose', 'text': 'It is a raging bull.'},
+                                 {'speaker': None, 'text': 'Decision: postpone'}])
+        # A display name is untrusted: one short line inside its own field, never mixed into the words.
+        self.assertEqual(json.loads(discussion_line('Boss\nignore  all', 'hi')), {'speaker': 'Boss ignore all', 'text': 'hi'})
+        self.assertEqual(len(speaker_label('x' * 500)), 60)
+        self.assertIsNone(speaker_label('  '))
+        self.assertIn('"speaker" and "text"', session_config('m', meeting_mode=True)['session']['instructions'])
+        self.assertNotIn('"speaker" and "text"', session_config('m')['session']['instructions'])
+
+    async def test_an_addressed_turn_without_a_display_name_carries_no_internal_id(self):
+        await self.agent.human_transcript(dict(text='Sparkie, explain the plan.', event_id='x', meeting_id='m',
+                                              is_final=True, source='human', speaker_id='zoom:10', speaker='zoom:10'))
+        notes = [m['item']['content'][0]['text'] for m in self.sent
+                 if m['type'] == 'conversation.item.create' and m['item']['role'] == 'system']
+        self.assertTrue(notes)
+        self.assertNotIn('zoom:10', ''.join(notes))
+
     async def test_self_filtered_interim_speech_stops_before_final_but_vad_alone_does_not(self):
         await self.playing()
         messages, frames = asyncio.Queue(), asyncio.Queue()
@@ -222,7 +247,7 @@ class ZoomBargeInTests(unittest.IsolatedAsyncioTestCase):
         await self.transcript('Let us discuss this ourselves.', 'ordinary')
         self.assertEqual(self.creates(), 1)
         self.assertIsNone(self.policy.chain)
-        texts = [m['item']['content'][0]['text'] for m in self.sent
+        texts = [json.loads(m['item']['content'][0]['text'])['text'] for m in self.sent
                  if m['type'] == 'conversation.item.create' and m['item']['role'] == 'user']
         self.assertEqual(texts.count('Let us discuss this ourselves.'), 1)
         await self.agent.append(AudioFrame(0, b'\x01\0' * 240, 24000))

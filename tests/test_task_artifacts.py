@@ -98,10 +98,12 @@ class DocumentPipelineTests(unittest.IsolatedAsyncioTestCase):
             class Worker:
                 workspace = root
 
-                async def run(self, request, transcript):
+                async def run_with_progress(self, request, transcript, progress):
                     if 'Hall A' in request:
+                        progress(interim='The Hall A capacity is still being verified.')
                         started.set()
                         await finish.wait()
+                        progress(interim='A second unverified estimate for Hall A.')
                     path = self.workspace / 'capacity.md'
                     path.write_text(f'# {request}\n')
                     return completion(path)
@@ -114,16 +116,21 @@ class DocumentPipelineTests(unittest.IsolatedAsyncioTestCase):
                 center.mark_output_origin(old)
                 center.mark_output_origin(current)
                 await asyncio.wait_for(started.wait(), 1)
+                self.assertEqual([job['task_id'] for job in center.pending_announcements()], [old])
+                offers = center.offer_announcements([old])
                 for question in ('Drop the Hall A check?', 'Do not drop the Hall A check.'):
                     center.supersede_zoom_results(question)
                     self.assertNotIn('superseded_revision', center.status(old))
                 center.supersede_zoom_results("We've switched from Hall A to Hall B.")
+                center.defer_announcements(offers)
+                self.assertEqual(center.pending_announcements(), [])
                 finish.set()
                 await asyncio.wait_for(asyncio.gather(*center.runners.values()), 1)
                 snapshot = store.snapshot(workspace)
                 jobs = {task['task_id']: task for task in snapshot['tasks']}
                 self.assertEqual(jobs[old]['status'], 'cancelled')
                 self.assertIsNone(jobs[old]['result'])
+                self.assertNotIn('interim', center.status(old))
                 self.assertEqual(jobs[current]['status'], 'completed')
                 self.assertEqual([doc['task_id'] for doc in snapshot['artifacts']], [current])
                 self.assertEqual([job['task_id'] for job in center.pending_announcements()], [current])
