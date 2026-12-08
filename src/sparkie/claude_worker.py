@@ -203,6 +203,7 @@ class ClaudeTaskWorker:
         command = self.command(access, output_directory, model, accounts)
         with tempfile.TemporaryDirectory(prefix='sparkie-task-') as directory:
             env = dict(os.environ)
+            env.pop('TINKER_API_KEY', None)
             # Bill through the CLI login, never through an API key exported for something else.
             env.pop('ANTHROPIC_API_KEY', None)
             try:

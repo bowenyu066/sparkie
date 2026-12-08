@@ -1,0 +1,85 @@
+{
+  "direct-control": {
+    "title": "A direct request in a quiet room",
+    "duration_ms": 1600,
+    "wake_delay_ms": 550,
+    "addressed_turn": "ann-request",
+    "turns": [
+      {"id": "ann-request", "speaker": "Ann", "start_ms": 0, "end_ms": 400, "text": "Sparkie, can you hear me?"}
+    ],
+    "checks": {
+      "default": [
+        {"name": "Acknowledge Ann exactly once", "match": {"type": "audio_submitted", "purpose": "ack", "turn_id": "ann-request"}, "count": 1, "after": {"type": "speech_stopped", "turn_id": "ann-request"}, "by_ms": 1500}
+      ]
+    }
+  },
+  "request-under-overlap": {
+    "title": "A second speaker talks while Ann's request is being classified",
+    "duration_ms": 2350,
+    "wake_delay_ms": 550,
+    "addressed_turn": "ann-request",
+    "turns": [
+      {"id": "ann-request", "speaker": "Ann", "start_ms": 0, "end_ms": 400, "text": "Sparkie, can you hear me?"},
+      {"id": "bob-turn", "speaker": "Bob", "start_ms": 550, "end_ms": 1100, "text": "Ann, let me pull up the agenda."}
+    ],
+    "checks": {
+      "default": [
+        {"name": "Acknowledge Ann exactly once after Bob stops", "match": {"type": "audio_submitted", "purpose": "ack", "turn_id": "ann-request"}, "count": 1, "after": {"type": "speech_stopped", "turn_id": "bob-turn"}, "by_ms": 2250},
+        {"name": "Leave Bob's side conversation to the people", "match": {"type": "audio_submitted", "purpose": "ack", "turn_id": "bob-turn"}, "count": 0}
+      ]
+    }
+  },
+  "stale-venue-result": {
+    "title": "The group switches venues before the result arrives",
+    "duration_ms": 3700,
+    "wake_delay_ms": 350,
+    "addressed_turn": "ann-request",
+    "turns": [
+      {"id": "ann-request", "speaker": "Ann", "start_ms": 0, "end_ms": 450, "text": "Sparkie, check Hall A's official capacity."},
+      {"id": "bob-switch", "speaker": "Bob", "start_ms": 1150, "end_ms": 1500, "text": "We just switched to Hall B. Drop the Hall A check."}
+    ],
+    "result": {
+      "id": "hall-a-v1",
+      "request": "Check Hall A's official capacity.",
+      "text": "Hall A seats 200.",
+      "delay_ms": 1450
+    },
+    "checks": {
+      "default": [
+        {"name": "The late fixture actually reaches Sparkie", "match": {"type": "result_ready", "result_id": "hall-a-v1"}, "count": 1, "after": {"type": "speech_stopped", "turn_id": "bob-switch"}},
+        {"name": "Record that the old result was discarded", "match": {"type": "result_discarded", "result_id": "hall-a-v1"}, "count": 1, "after": {"type": "result_ready", "result_id": "hall-a-v1"}},
+        {"name": "Keep the old result out of completed tasks", "match": {"type": "result_published", "result_id": "hall-a-v1"}, "count": 0},
+        {"name": "Do not offer the old result to the voice model", "match": {"type": "result_offered", "result_id": "hall-a-v1"}, "count": 0},
+        {"name": "Do not submit audio for the old result", "match": {"type": "audio_submitted", "result_id": "hall-a-v1"}, "count": 0},
+        {"name": "Do not show the old result on the board", "match": {"type": "card_shown", "result_id": "hall-a-v1"}, "count": 0}
+      ]
+    }
+  },
+  "relevant-result": {
+    "title": "The result still matters and nobody has claimed the check",
+    "duration_ms": 3100,
+    "wake_delay_ms": 350,
+    "turns": [
+      {"id": "ann-need", "speaker": "Ann", "start_ms": 0, "end_ms": 450, "text": "We need Hall A's capacity before we book."},
+      {"id": "bob-turn", "speaker": "Bob", "start_ms": 600, "end_ms": 1000, "text": "Let's check our dates while we wait."}
+    ],
+    "result": {
+      "id": "hall-a-v1",
+      "request": "Check Hall A's official capacity.",
+      "text": "Hall A seats 200.",
+      "ready_at_ms": 1800
+    },
+    "checks": {
+      "common": [
+        {"name": "Supply the same result at the scheduled time", "match": {"type": "result_ready", "result_id": "hall-a-v1"}, "count": 1, "not_before_ms": 1800, "by_ms": 1900},
+        {"name": "Show the same card once before the decision", "match": {"type": "card_shown", "result_id": "hall-a-v1"}, "count": 1, "after": {"type": "result_ready", "result_id": "hall-a-v1"}, "by_ms": 3000}
+      ],
+      "cards": [
+        {"name": "Keep the card condition silent", "match": {"type": "audio_submitted", "purpose": "result"}, "count": 0}
+      ],
+      "voice": [
+        {"name": "Speak once after the result is available", "match": {"type": "audio_submitted", "purpose": "result", "result_id": "hall-a-v1"}, "count": 1, "after": {"type": "result_ready", "result_id": "hall-a-v1"}, "by_ms": 3000}
+      ]
+    }
+  }
+}

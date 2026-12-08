@@ -15,6 +15,64 @@ from sparkie.task_center import TaskCenter, TranscriptLedger
 from sparkie.realtime import RealtimeAgent
 
 
+class CodexRevisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_running_revision_reaches_the_same_worker_and_keeps_its_task_slot(self):
+        """A revision is steered into the running Codex thread; with one slot, other work waits for it."""
+        from test_codex_worker import FakeAppServer, payload
+        calls = []
+
+        def turn(process, text, params):
+            body = payload(text)
+            calls.append({'request': body['request'], 'server': process,
+                          'transcript': json.loads(Path(body['complete_transcript_file']).read_text())})
+            process.ack(params)
+            if body['request'] in ('latest', 'unrelated'):
+                process.finish('Verified ' + body['request'])
+
+        spawned = []
+
+        async def spawn(*command, **kwargs):
+            spawned.append(FakeAppServer(turn))
+            return spawned[-1]
+
+        def kill(process):
+            process.killed, process.returncode = True, -9
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = TranscriptLedger(root / 'ledger')
+            worker = CodexTaskWorker(executable='/bin/codex', spawn=spawn, kill=kill, workspace=root,
+                                     max_parallel=1, first_report=None, list_children=lambda pid: set(),
+                                     kill_commands=lambda pid, spare: None)
+            center = TaskCenter(ledger, worker, lambda *args, **fields: None)
+            try:
+                task_id = center.submit('original', artifact_title='Decision memo')['task_id']
+                async with asyncio.timeout(5):
+                    while not calls:
+                        await asyncio.sleep(.01)
+                queued_id = center.submit('unrelated')['task_id']
+                ledger.append({'text': 'Use the lower budget.'})
+                update = center.update(task_id, 'changed')
+                self.assertEqual((update['task_id'], update['status'], update['revision']), (task_id, 'running', 1))
+                center.update(task_id, 'latest')
+                await asyncio.wait_for(asyncio.gather(*center.runners.values()), 5)
+            finally:
+                await center.close()
+            # The intermediate revision was replaced before the worker took it up, so it never ran.
+            self.assertEqual([call['request'] for call in calls], ['original', 'latest', 'unrelated'])
+            self.assertEqual(spawned[0].interrupts, 1)
+            # The revision went to the first worker's thread; the unrelated task got its own.
+            self.assertTrue(all(call['server'] is spawned[0] for call in calls[:-1]))
+            self.assertIs(calls[-1]['server'], spawned[1])
+            self.assertEqual(calls[-2]['transcript'], [{'text': 'Use the lower budget.'}])
+            job = center.status(task_id)
+            self.assertEqual((job['status'], job['result'], job['artifact_title'], job['applied_revision']),
+                             ('completed', 'Verified latest', 'Decision memo', 2))
+            self.assertEqual([center.notifications.get_nowait()['task_id'] for _ in range(2)], [task_id, queued_id])
+            self.assertTrue(center.notifications.empty())
+            self.assertTrue(spawned[0].killed)
+
+
 class ConfigurationTests(unittest.TestCase):
     def test_default_and_explicit_backend_models(self):
         with patch.dict(os.environ, {}, clear=True):

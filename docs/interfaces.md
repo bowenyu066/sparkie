@@ -28,7 +28,7 @@ The separate /multitrack.html transcription lab uses one physical microphone wit
 
 Realtime exposes delegate_task, update_task, task_status, cancel_task, remain_silent, list_artifacts, present_artifact and hide_artifact. Work requiring research, current information, files, code or other external tools is delegated. File creation and browser opening have no foreground shortcuts.
 
-TaskCenter persists request, artifact_title, transcript snapshot, worker progress, queued/running/completed/failed/cancelled status and verified result. Tasks serialize through one worker while voice stays responsive. Devin retains one ACP process/conversation per voice session; queued updates replace the request, and running updates interrupt/continue that task asynchronously. Cancellation does not roll back external effects. Codex runs with configured CLI settings and login. Neither backend uses the foreground OpenAI key for CLI billing.
+TaskCenter persists request, artifact_title, transcript snapshot, worker progress, queued/running/completed/failed/cancelled status and verified result. Voice stays responsive while background work runs. Queued updates replace the request. A running Codex task keeps its ID and worker slot while the superseded CLI process is stopped and the latest brief starts with a fresh transcript snapshot. Devin retains one ACP process/conversation per voice session. Cancellation does not roll back external effects. Both backends use their configured CLI login.
 
 Workers receive the finalized transcript snapshot available at delegation and explicit request details; later speech is not silently added. Background completion/failure creates a notification for the foreground to consider. Session end cancels unfinished work. File materialization and presentation contracts follow below.
 
@@ -380,8 +380,8 @@ cancels the workers and links each one to its item.
   whether to say them (below). Voice-started results are announced as before. Every finished worker
   wakes the dispatcher, which sees the result under the item's `task`. Dropping an item stops its worker.
 - **Speaking.** `{"action": "speak", "item", "kind": result|offer|question|info, "message"}` asks the
-  voice to say something unprompted. Code checks it twice. When the model asks: no line arrived
-  during the call (`not_caught_up`), the item is not dropped, not owned by a person, not a direct
+  voice to say something unprompted. Code checks requests when queued and before delivery. When the
+  model asks: no line arrived during the call (`not_caught_up`), the item is not dropped, not owned by a person, not a direct
   request (the voice reports those), not a declined offer again, not words already said, only one
   request waiting (`speech_pending`; a newer one for the same item replaces it), and at least
   20 s since the last unprompted speech (`too_soon`). Right before the voice talks: the same item
@@ -389,11 +389,22 @@ cancels the workers and links each one to its item.
   under 60 s old. The voice then speaks only when no wake decision is pending, nobody is talking,
   0.75 s of quiet has passed, it is not muted, and no direct-request result is waiting. It words the
   message itself and may stay silent if the moment has passed. The item shows the outcome under
-  `speech`; an undelivered request wakes the dispatcher.
+  `speech`; an undelivered request wakes the dispatcher. A worker result stays tied to the worker
+  that produced it. If a new worker takes over the item, the earlier announcement is discarded with
+  `worker_result_superseded`.
 - **Shutdown.** Worker actions stop as soon as the meeting ends, before the task center closes.
 - Replays have no live voice, so a scripted Sparkie line may carry `"handoff": {"request", "title"}`;
   `--mode work` uses dry workers by default (`--worker claude` runs real ones) and a stand-in voice that
   says a speak request word for word after 0.75 s of quiet.
+
+A dispatcher announcement is checked again before its first playable PCM enters the playback queue,
+including after the preamble hold. If the item is now ineligible or the dispatcher needs to catch up,
+the audio is discarded and the dispatcher receives a delivery outcome.
+
+An explicit final Zoom turn such as “drop the Hall A check” or “switch from Hall A to Hall B” can
+invalidate the active revision of a uniquely identified task. TaskCenter checks revision and
+cancellation state before publishing a completion or artifact, including after materialization.
+This local check handles explicit English scope changes. The dispatcher continues to handle contextual changes.
 
 ### Speech to text
 

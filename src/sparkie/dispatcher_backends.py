@@ -47,6 +47,7 @@ NO_TOOLS_NOTE = 'You have no tools for this job and must not run commands. Read 
 def _login_env(*keys):
     """The child bills through its CLI login, never through an API key exported for something else."""
     env = dict(os.environ)
+    env.pop('TINKER_API_KEY', None)
     for key in keys:
         env.pop(key, None)
     return env
@@ -202,7 +203,7 @@ class CodexExecBackend:
                   f'Read the request below and reply.\n\n{request.full_prompt()}')
         with tempfile.TemporaryDirectory(prefix='sparkie-dispatcher-') as directory:
             output = Path(directory) / 'reply.txt'
-            env = _login_env('OPENAI_API_KEY', 'CODEX_API_KEY')
+            env = _login_env('OPENAI_API_KEY', 'CODEX_API_KEY', 'TINKER_API_KEY')
             try:
                 process = await self.spawn(
                     *self.command(directory, str(output)), stdin=asyncio.subprocess.PIPE,
@@ -306,7 +307,7 @@ class CodexAppServerBackend:
             self.process = await self.spawn(
                 executable, 'app-server', stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, cwd=self.directory.name, start_new_session=True,
-                limit=STREAM_LIMIT, env=_login_env('OPENAI_API_KEY', 'CODEX_API_KEY'))
+                limit=STREAM_LIMIT, env=_login_env('OPENAI_API_KEY', 'CODEX_API_KEY', 'TINKER_API_KEY'))
         except OSError:
             self.directory.cleanup()
             self.directory = None

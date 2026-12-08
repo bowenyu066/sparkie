@@ -21,6 +21,7 @@ FAILURE_NOTES = {
     'codex_unavailable': 'The Codex command-line tool is not installed on this computer.',
 }
 from .task_artifacts import materialize_result
+from .task_scope import obsolete_references, refers_to_job
 
 MAX_INTERIM_CHARS = 600
 MAX_INTERIM_REPORTS = 6
@@ -136,6 +137,14 @@ class TaskCenter:
             job['announcement'] = {'state': 'pending', 'attempt': notice.get('attempt', 0),
                                    'order': self._next_order(), 'interim': True, 'unheard': unheard and not news}
 
+    @staticmethod
+    def _withdraw_interim(job):
+        for key in ('interim', 'interim_news', 'interim_at', 'interim_reports'):
+            job.pop(key, None)
+        if (job.get('announcement') or {}).get('interim'):
+            # Preserve the attempt number so a later announcement cannot reuse it.
+            job['announcement']['state'] = 'withdrawn'
+
     def _record(self, job):
         record = {k: v for k, v in job.items() if k not in ('snapshot', 'artifact')}
         if job.get('artifact'):
@@ -161,6 +170,21 @@ class TaskCenter:
     def mark_output_origin(self, task_id):
         self.jobs[task_id]['zoom_output_origin'] = 'addressed_turn'
         self._save(self.jobs[task_id])
+
+    def supersede_zoom_results(self, text):
+        """Revise delivery eligibility as soon as a final explicit scope change arrives."""
+        for reference in obsolete_references(text):
+            matching = [job for job in self.jobs.values()
+                        if (job.get('zoom_output_origin') == 'addressed_turn' or job.get('announce') is False)
+                        and job['status'] in ('queued', 'running') and refers_to_job(reference, job)]
+            if len(matching) != 1:
+                continue
+            job = matching[0]
+            revision = job.get('revision', 0)
+            if job.get('superseded_revision') != revision:
+                job['superseded_revision'] = revision
+                self._withdraw_interim(job)
+                self._save(job)
 
     def offer_announcements(self, task_ids):
         offers = []
@@ -260,18 +284,25 @@ class TaskCenter:
         except asyncio.CancelledError:
             job['status'] = 'cancelled'
         except Exception as exc:
-            job.update(status='failed', error_type=type(exc).__name__)
-            code = exc.args[0] if isinstance(exc, ProviderError) and exc.args else None
-            if isinstance(code, str) and code.isidentifier() and len(code) <= 60:
-                job['error'] = code
-                if code in FAILURE_NOTES:
-                    job['note'] = FAILURE_NOTES[code]
+            if job['status'] == 'cancelled' or job.get('superseded_revision') == job.get('revision', 0):
+                job['status'] = 'cancelled'
+            else:
+                job.update(status='failed', error_type=type(exc).__name__)
+                code = exc.args[0] if isinstance(exc, ProviderError) and exc.args else None
+                if isinstance(code, str) and code.isidentifier() and len(code) <= 60:
+                    job['error'] = code
+                    if code in FAILURE_NOTES:
+                        job['note'] = FAILURE_NOTES[code]
         finally:
             job['finished_at'] = time.time()
             self._save(job)
 
     async def _run_worker(self, job):
         async with self.semaphore:
+            revision = job.get('revision', 0)
+            if job['status'] != 'queued' or job.get('superseded_revision') == revision:
+                job['status'] = 'cancelled'
+                return
             chosen = job.get('requested_model') if getattr(self.worker, 'supports_model', False) else None
             job.update(status='running', started_at=time.time(),
                        backend=getattr(self.worker, 'backend', 'unknown'),
@@ -279,7 +310,9 @@ class TaskCenter:
             self._save(job)
             def progress(**fields):
                 interim, news = fields.pop('interim', None), fields.pop('interim_news', True) is not False
-                current = fields.pop('interim_revision', None) in (None, job.get('revision', 0))
+                revision = job.get('revision', 0)
+                current = (fields.pop('interim_revision', None) in (None, revision)
+                           and job.get('superseded_revision') != revision)
                 closed = job.get('updates_closed')  # read before this update: a result ends the reports
                 job.update(**fields, progress_at=time.time())
                 # Only a report about the request as it stands now, from a worker that has not returned.
@@ -293,23 +326,39 @@ class TaskCenter:
             if job.get('accounts') and getattr(self.worker, 'supports_accounts', False):
                 extra['accounts'] = True
             if getattr(self.worker, 'supports_updates', False):
-                job['result'] = await self.worker.run_with_progress(
+                result = await self.worker.run_with_progress(
                     job['request'], job['snapshot'], progress, updates=self.updates[job['task_id']],
-                    initial_revision=job.get('revision', 0), **extra)
+                    initial_revision=revision, **extra)
             elif hasattr(self.worker, 'run_with_progress'):
-                job['result'] = await self.worker.run_with_progress(job['request'], job['snapshot'], progress, **extra)
+                result = await self.worker.run_with_progress(job['request'], job['snapshot'], progress, **extra)
             else:
-                job['result'] = await self.worker.run(job['request'], job['snapshot'])
+                result = await self.worker.run(job['request'], job['snapshot'])
+            job['updates_closed'] = True
+            # Some adapters consume updates without emitting an applied_revision progress event.
+            if self.updates[job['task_id']].empty():
+                revision = job.get('revision', revision)
+            revision = job.get('applied_revision', revision)
+            self.emit('background_result_arrived', task_id=job['task_id'], revision=revision)
+            if self._discard_stale_result(job, revision):
+                return
             # Research work may write only in its own task folder, so it may publish a document only
             # from there; reading any path it names would let it push other workspace files to the meeting.
-            if job.get('access') != 'research':
-                job.update(await asyncio.to_thread(materialize_result, job['result'],
-                                                   getattr(self.worker, 'workspace', Path.cwd())))
-            elif job.get('output_directory'):
-                job.update(await asyncio.to_thread(materialize_result, job['result'],
-                                                   getattr(self.worker, 'workspace', Path.cwd()),
-                                                   roots=[job['output_directory']]))
-            job['status'] = 'completed'
+            research = job.get('access') == 'research'
+            materialized = {'result': result}
+            if not research or job.get('output_directory'):
+                roots = {'roots': [job['output_directory']]} if research else {}
+                materialized = await asyncio.to_thread(materialize_result, result,
+                                                       getattr(self.worker, 'workspace', Path.cwd()), **roots)
+            if not self._discard_stale_result(job, revision):
+                job.update(materialized, status='completed')
+
+    def _discard_stale_result(self, job, revision):
+        if (job['status'] == 'running' and job.get('revision', 0) == revision
+                and job.get('superseded_revision') != revision):
+            return False
+        job['status'] = 'cancelled'
+        self.emit('background_result_discarded', task_id=job['task_id'], revision=revision)
+        return True
 
     def status(self, task_id):
         job = self.jobs.get(task_id)
@@ -357,12 +406,7 @@ class TaskCenter:
         job.update(request=request, snapshot=staged['snapshot'], snapshot_file=staged['snapshot_file'],
                    transcript_records=len(self.ledger.records), updated_at=time.time(),
                    revision=staged['revision'])
-        # Reports so far answer the old request: nobody should hear them as news about the new one.
-        for key in ('interim', 'interim_news', 'interim_at', 'interim_reports'):
-            job.pop(key, None)
-        if (job.get('announcement') or {}).get('interim'):
-            # Kept, not deleted, so its attempt number is never reused by a later announcement.
-            job['announcement']['state'] = 'withdrawn'
+        self._withdraw_interim(job)
         if running_update:
             self.updates[task_id].put_nowait((request, job['snapshot'], job['revision']))
             job.update(update_delivery='pending',
@@ -372,7 +416,7 @@ class TaskCenter:
 
     def cancel(self, task_id):
         runner = self.runners.get(task_id)
-        if runner and not runner.done():
+        if runner and not runner.done() and not runner.cancelling():
             runner.cancel()
             job = self.jobs[task_id]
             job.update(status='cancelled', finished_at=time.time())
@@ -384,7 +428,8 @@ class TaskCenter:
         if self.warmup:
             self.warmup.cancel()
         for runner in self.runners.values():
-            runner.cancel()
+            if not runner.cancelling():
+                runner.cancel()
         # The whole voice session is ending: close the persistent process now,
         # rather than waiting for a turn cancellation to consume the web shutdown grace period.
         if hasattr(self.worker, 'close'):

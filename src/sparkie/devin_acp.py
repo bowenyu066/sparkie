@@ -51,6 +51,7 @@ class DevinTaskWorker:
             self._directory = tempfile.TemporaryDirectory(prefix='sparkie-devin-')
             env = dict(os.environ)
             env.pop('OPENAI_API_KEY', None)
+            env.pop('TINKER_API_KEY', None)
             self.process = await asyncio.create_subprocess_exec(
                 executable, '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
                 'acp', '--model', self.model, cwd=self.workspace, env=env,

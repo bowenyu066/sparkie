@@ -25,7 +25,19 @@ For Zoom, [build the bridge](zoom-macos.md), keep the workspace and frontend run
 ZOOM_PLATFORM=macos bash scripts/zoom.sh --language en-US --seconds 3600
 ~~~
 
-SPARKIE_TASK_BACKEND selects devin or codex. Devin defaults to swe-1-6-fast and reuses one process/conversation per voice session. Tasks are serial; foreground conversation continues. Running Devin tasks accept revisions through update_task; prior external effects are not rolled back. Other backends may reject updates after execution starts. Ending the session terminates pending work.
+Set `SPARKIE_TASK_BACKEND` to `claude`, `codex` or `devin`. Running tasks accept revisions through `update_task`.
+For Codex, the revised brief keeps its task ID and worker slot. Sparkie stops the old invocation and starts Codex with
+the new brief and transcript snapshot. Only the current revision can publish a result. Prior external effects are not
+rolled back. Ending the session terminates pending work.
+
+### Tinker voice on macOS
+
+The default `SPARKIE_VOICE_PROVIDER=openai` uses the existing Realtime connection and `OPENAI_API_KEY`. To use
+Tinker on macOS, set `SPARKIE_VOICE_PROVIDER=tinker` in the local `.env` and fill in `TINKER_API_KEY` and `DEEPGRAM_API_KEY`.
+This selects Deepgram streaming transcription and turn detection, Tinker Inkling 2 Small for replies and tool calls,
+and macOS speech synthesis in the language selected by `--language`. Set `SPARKIE_WAKE_ROUTER=rules` for local Zoom
+wake detection with those two keys. The foreground selection is independent of the background task backend.
+The same launch command and [doctor check](manual-setup.md) apply. The first reply exercises the Tinker connection.
 
 ## Identity and replies
 

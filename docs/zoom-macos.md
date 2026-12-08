@@ -34,6 +34,8 @@ The separate probe checks admission/audio reception without model calls. Stoppin
 
 ## Audio and sharing
 
+The native receiver disables its own Zoom meeting speaker before connecting to computer audio. The Zoom desktop client keeps its normal audio output. The receiver uses the SDK raw-audio subscription for input and the virtual microphone for output. If Zoom rejects the speaker change, startup reports `local_playback_config_failed`.
+
 The bridge publishes mixed A frames, participant U frames and metadata. Participant mode excludes the SDK self-track and uses final participant transcripts as foreground input. cancel-v1 provides an acknowledged playback barrier. Microphone callback readiness is required before playback; mute is distinct from playback failure.
 
 The meeting board (frontend/dashboard.html, fed live by the session through the workspace server) reaches the room as Sparkie's own video by default, so it stays visible while someone else shares: the W command loads it in WKWebView and sends the snapshots through a virtual camera (the real camera is never opened). SPARKIE_ZOOM_BOARD=share sends it as a screen share instead, and off sends nothing; a camera that does not start within about 18 s falls back to sharing. The V command loads a page in the same WKWebView for sharing. Native sharing emits 1280x720 I420 snapshots with at most one pending capture. App-window fallback needs screen-recording permission. Frontend/backend must remain reachable. Returning from a report preserves the shared board.

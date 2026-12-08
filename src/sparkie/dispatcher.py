@@ -441,7 +441,7 @@ class Dispatcher:
         self.seen_revisions = {task_id: record.get('revision') for task_id, record in self.task_records.items()}
         visible = self._visible_items()
         self.seen_items = {item['id'] for item in visible}
-        self.seen_reports = {item['id']: (item['task'].get('status'), item['task'].get('interim'))
+        self.seen_reports = {item['id']: self._report_basis(item['task'])
                              for item in visible if item.get('task')}
         request = DispatchRequest(
             instructions=self.instructions, transcript=self.transcript.render(1, upto),
@@ -858,19 +858,19 @@ class Dispatcher:
         kind = action.get('kind', 'info' if self.initiative == 'full' else None)
         if kind not in INITIATIVE_SPEECH[self.initiative]:
             raise ItemError('invalid_kind')
-        task = item.get('task') or {}
-        if self.initiative != 'full' and kind == 'result' and (item['id'] not in self.item_tasks or not (
-                task.get('status') == 'completed' or (task.get('status') == 'running' and task.get('interim')))):
-            # Only what a worker this dispatcher started has found: its result, or an interim report.
-            raise ItemError('no_worker_result')
-        seen = getattr(self, 'seen_reports', {}).get(item['id'])
-        if kind == 'result' and seen and seen[0] == 'running' and seen != (task.get('status'), task.get('interim')):
-            # The model wrote this from an interim report; the worker has reported again or finished
-            # since, which has already woken the dispatcher to decide again.
-            raise ItemError('superseded')
+        item_id = item['id']
+        task_id = self.item_tasks.get(item_id) if kind == 'result' else None
+        report = self._report_basis(self.task_records.get(task_id, {}))
+        if kind == 'result':
+            seen = getattr(self, 'seen_reports', {}).get(item_id)
+            if seen and seen[0] == 'running' and seen != report:
+                raise ItemError('superseded')
+            status, interim, _ = report
+            if (task_id is not None or self.initiative != 'full') and not (
+                    status == 'completed' or (status == 'running' and interim)):
+                raise ItemError('no_worker_result')
         if kind == 'correction' and not any(line['kind'] == 'sparkie' for line in self.transcript.lines):
             raise ItemError('nothing_to_correct')
-        item_id = item['id']
         if len(self.transcript) > upto:
             # The room said more while the model decided; it must decide again with those lines.
             self.poke(f'new lines arrived while you decided to speak about item {item_id}; decide again')
@@ -898,10 +898,8 @@ class Dispatcher:
         self.speech_serial += 1
         request = SpeechRequest(f's{self.speech_serial}', item_id, message, kind, now + SPEECH_EXPIRY_SECONDS,
                                 check=None, done=None)
-        # An interim report is only worth saying while it is still the latest word from that worker.
-        basis = (task.get('status'), task.get('interim')) if kind == 'result' and task.get('status') == 'running' \
-            else None
-        request.check = lambda: self._delivery_check(request, basis)
+        basis = report if report[0] == 'running' else None
+        request.check = lambda: self._delivery_check(request, task_id, basis)
         request.done = lambda status, reason=None: self._speech_done(request, status, reason)
         try:
             accepted = self.voice.queue_speech(request)
@@ -913,14 +911,14 @@ class Dispatcher:
         self._set_speech(request, 'queued')
         self.emit('dispatcher_speech_queued', request_id=request.request_id, item_id=item_id, speech_kind=kind)
 
-    def _delivery_check(self, request, basis=None):
+    @staticmethod
+    def _report_basis(task):
+        return task.get('status'), task.get('interim'), task.get('revision')
+
+    def _delivery_check(self, request, task_id, basis):
         """The voice asks right before it talks: None to go, 'wait' for not yet, else a reason to drop."""
         if self.pending_speech is not request:
             return 'withdrawn'
-        if basis is not None:
-            task = (self.items.get(request.item_id) or {}).get('task') or {}
-            if (task.get('status'), task.get('interim')) != basis:
-                return 'superseded'  # the worker has reported again or finished since
         if self.closed or self.work_stopped:
             return 'meeting_ending'
         if self.clock() > request.expires_at:
@@ -928,6 +926,10 @@ class Dispatcher:
         reason = self._speech_blocker(request.item_id, request.kind, request.message)
         if reason:
             return reason
+        if task_id is not None and self.item_tasks.get(request.item_id) != task_id:
+            return 'worker_result_superseded'
+        if basis is not None and self._report_basis(self.task_records.get(task_id, {})) != basis:
+            return 'superseded'  # the worker has reported again, been revised or finished
         if self._offer_too_soon(request.kind):
             return 'offer_too_soon'
         if not self.idle:

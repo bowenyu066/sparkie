@@ -212,6 +212,25 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'cancelled'}})
         self.assertEqual(outcomes, [('not_delivered', 'cut_off')])
 
+    async def test_dispatcher_rechecks_ownership_before_releasing_held_audio(self):
+        import base64
+        self.agent.hold_preambles = True
+        verdicts = [None]
+        request, outcomes = self.speech_request(verdicts)
+        self.agent.queue_speech(request)
+        await self.agent._dispatcher_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'dispatch'}})
+        item = {'response_id': 'dispatch', 'item_id': 'held-result'}
+        await self.agent.handle({'type': 'response.output_audio.delta', **item,
+                                 'delta': base64.b64encode(b'\x01\x00' * 2400).decode()})
+        self.assertIn('held-result', self.agent.held)
+        verdicts[0] = 'item_owned_by_person'
+        await self.agent.handle({'type': 'response.output_audio_transcript.done', **item,
+                                 'transcript': 'Hall B seats 300 and is free on Friday.'})
+        self.assertNotIn('held-result', self.audio.outputs)
+        self.assertNotIn('assistant_transcript', self.events)
+        self.assertEqual(outcomes, [('not_delivered', 'item_owned_by_person')])
+
     async def test_dispatcher_speech_that_fails_its_check_is_dropped_unspoken(self):
         request, outcomes = self.speech_request(['item_owned_by_person'])
         self.agent.queue_speech(request)

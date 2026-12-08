@@ -86,6 +86,58 @@ class DocumentTests(unittest.TestCase):
 
 
 class DocumentPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_switching_venues_discards_the_old_document_before_board_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = WorkspaceStore(root / 'board.db')
+            runtime = AgentRuntime(store, EventBus())
+            workspace = store.create_workspace('fixture', 'venue switch')
+            started = asyncio.Event()
+            finish = asyncio.Event()
+
+            class Worker:
+                workspace = root
+
+                async def run_with_progress(self, request, transcript, progress):
+                    if 'Hall A' in request:
+                        progress(interim='The Hall A capacity is still being verified.')
+                        started.set()
+                        await finish.wait()
+                        progress(interim='A second unverified estimate for Hall A.')
+                    path = self.workspace / 'capacity.md'
+                    path.write_text(f'# {request}\n')
+                    return completion(path)
+
+            center = TaskCenter(TranscriptLedger(root / 'ledger'), Worker(),
+                                lambda kind, **fields: runtime.mirror_task(workspace, fields))
+            try:
+                old = center.submit("Check Hall A's official capacity")['task_id']
+                current = center.submit("Check Hall B's official capacity")['task_id']
+                center.mark_output_origin(old)
+                center.mark_output_origin(current)
+                await asyncio.wait_for(started.wait(), 1)
+                self.assertEqual([job['task_id'] for job in center.pending_announcements()], [old])
+                offers = center.offer_announcements([old])
+                for question in ('Drop the Hall A check?', 'Do not drop the Hall A check.'):
+                    center.supersede_zoom_results(question)
+                    self.assertNotIn('superseded_revision', center.status(old))
+                center.supersede_zoom_results("We've switched from Hall A to Hall B.")
+                center.defer_announcements(offers)
+                self.assertEqual(center.pending_announcements(), [])
+                finish.set()
+                await asyncio.wait_for(asyncio.gather(*center.runners.values()), 1)
+                snapshot = store.snapshot(workspace)
+                jobs = {task['task_id']: task for task in snapshot['tasks']}
+                self.assertEqual(jobs[old]['status'], 'cancelled')
+                self.assertIsNone(jobs[old]['result'])
+                self.assertNotIn('interim', center.status(old))
+                self.assertEqual(jobs[current]['status'], 'completed')
+                self.assertEqual([doc['task_id'] for doc in snapshot['artifacts']], [current])
+                self.assertEqual([job['task_id'] for job in center.pending_announcements()], [current])
+            finally:
+                await center.close()
+                store.close()
+
     async def test_realtime_names_output_before_worker_runs_and_title_survives_completion(self):
         from unittest.mock import AsyncMock
         from sparkie.realtime import RealtimeAgent

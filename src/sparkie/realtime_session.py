@@ -23,6 +23,8 @@ from .task_workers import configured_task_worker
 from .dispatcher_backends import configured_dispatcher
 from .event_output import EventOutput
 from .semantic_turns import SEMANTIC_EAGERNESS, SemanticTurnEars
+from .tinker_voice import TinkerVoiceAgent, TINKER_VOICE_MODEL
+from .voice_config import macos_tts_available, voice_configuration
 from .workspace_services import WorkspaceServices
 from .board import BoardFeed
 from .screen_share import ScreenShare
@@ -95,12 +97,15 @@ async def share_workspace(meeting, workspace, emit, mode=None):
 
 async def run(args):
     os.umask(0o077)
-    stt = os.getenv('SPARKIE_STT') or 'openai'
-    if stt not in ('openai', 'deepgram'):
-        print(json.dumps({'type': 'configuration_error', 'invalid': 'SPARKIE_STT must be openai or deepgram'}), flush=True)
+    try:
+        voice_provider, stt, keys = voice_configuration()
+        if voice_provider == 'tinker' and not macos_tts_available():
+            raise ValueError('SPARKIE_VOICE_PROVIDER=tinker requires macOS speech synthesis')
+    except ValueError as exc:
+        print(json.dumps({'type': 'configuration_error', 'invalid': str(exc)}), flush=True)
         return 1
-    missing = [name for name in ('OPENAI_API_KEY',) + (('DEEPGRAM_API_KEY',) if stt == 'deepgram' else ())
-               if not os.getenv(name)]
+    tinker = voice_provider == 'tinker'
+    missing = [name for name in keys if not os.getenv(name)]
     if missing:
         print(json.dumps({'type': 'configuration_error', 'missing': missing}), flush=True)
         return 1
@@ -223,9 +228,14 @@ async def run(args):
         # Work mode: the voice's hand-offs become items with workers, owned by the dispatcher.
         from .dispatcher import VoiceTasks
         voice_tasks = VoiceTasks(center, dispatcher)
-    agent = RealtimeAgent(os.environ['OPENAI_API_KEY'], audio, voice_tasks, emit,
-                          model=os.getenv('OPENAI_REALTIME_MODEL') or 'gpt-realtime-2.1',
-                          output_policy=output_policy, wake_router=wake_router, workspace=workspace)
+    if tinker:
+        agent = TinkerVoiceAgent(os.environ['TINKER_API_KEY'], audio, voice_tasks, emit,
+                                 model=os.getenv('TINKER_VOICE_MODEL') or TINKER_VOICE_MODEL, language=args.language,
+                                 output_policy=output_policy, wake_router=wake_router, workspace=workspace)
+    else:
+        agent = RealtimeAgent(os.environ['OPENAI_API_KEY'], audio, voice_tasks, emit,
+                              model=os.getenv('OPENAI_REALTIME_MODEL') or 'gpt-realtime-2.1',
+                              output_policy=output_policy, wake_router=wake_router, workspace=workspace)
     if dispatcher is not None and dispatcher.mode == 'work':
         dispatcher.voice = agent  # the dispatcher may ask the voice to speak (dispatcher.speak)
     dg_ready = asyncio.Event()
@@ -240,6 +250,8 @@ async def run(args):
         ears = DeepgramEars(os.environ['DEEPGRAM_API_KEY'], session_id, rate=24000,
                             model=stt_model, language=args.language, on_ready=dg_ready.set,
                             on_partial=lambda text: emit('transcript_partial', text=text))
+        if tinker:
+            ears.speech_events = True
     participant_stt = getattr(audio, 'participant_transcription', False)
     turn_detection = 'openai_server_vad' if stt == 'openai' else 'deepgram'
     if participant_stt and stt == 'openai':
@@ -261,7 +273,7 @@ async def run(args):
     elif participant_stt:
         from .participant_stt import ParticipantEars
         model = os.getenv('DEEPGRAM_MODEL') or 'nova-3'
-        turn_detection = os.getenv('SPARKIE_TURN_DETECTION') or 'semantic_vad'
+        turn_detection = 'deepgram' if tinker else (os.getenv('SPARKIE_TURN_DETECTION') or 'semantic_vad')
         if turn_detection not in ('semantic_vad', 'deepgram'):
             raise ValueError('SPARKIE_TURN_DETECTION must be semantic_vad or deepgram')
         semantic = turn_detection == 'semantic_vad'
@@ -276,7 +288,8 @@ async def run(args):
             participant_ears,
             speaker_name=audio.meeting.speaker_name, is_self=audio.meeting.is_self,
             max_streams=int(os.getenv('SPARKIE_ZOOM_MAX_STT_STREAMS') or '32'), on_event=emit,
-            speech_events=True, continuous_silence=semantic, idle_seconds=15 if semantic else 1.5)
+            speech_events=True, continuous_silence=semantic or tinker, idle_seconds=15 if semantic else 1.5,
+            sound_onsets=tinker)
         ears.on_ready = dg_ready.set  # Router readiness; connections open when a participant speaks.
     queues = [asyncio.Queue(maxsize=150), asyncio.Queue(maxsize=150)]
     stop = asyncio.Event()
@@ -305,7 +318,7 @@ async def run(args):
                 emit('transcript', **asdict(record))
                 if dispatcher is not None and record.is_final:
                     dispatcher.human_line(record.speaker, record.text, source_id=record.event_id)
-                if output_policy is not None:
+                if output_policy is not None or tinker:
                     handling_transcript = True
                     await agent.human_transcript(asdict(record))
                     handling_transcript = False
@@ -316,7 +329,7 @@ async def run(args):
                 stop.set()
                 raise  # Agent/native failures are not degraded Deepgram coverage.
             dg_active = False
-            if participant_stt:
+            if participant_stt or tinker:
                 try:
                     await agent.participant_input_failed()
                 except Exception:
@@ -428,7 +441,8 @@ async def run(args):
                 if message.get('type') == 'task.cancelled' and message.get('task_id')
                 else None)
             emit('workspace_linked', workspace_id=workspace.workspace_id, external_id=external)
-        emit('session_created', session_id=session_id, output=str(directory), model=agent.model, transport=transport_name)
+        emit('session_created', session_id=session_id, output=str(directory), model=agent.model,
+             transport=transport_name, voice_provider=voice_provider)
         emit('task_backend_config', backend=worker.backend, model=worker.model, max_parallel=center.max_parallel)
         center.start()
         if dispatcher_config_error is not None:
@@ -439,7 +453,7 @@ async def run(args):
         emit('transcription_config', provider=stt, model=stt_model,
              language=args.language, sample_rate=32000 if participant_stt else 24000,
              input_mode='per_participant' if participant_stt else 'mixed',
-             foreground_input='participant_final_text' if participant_stt else 'mixed_audio',
+             foreground_input='participant_final_text' if participant_stt else ('mixed_final_text' if tinker else 'mixed_audio'),
              turn_detection=turn_detection, semantic_eagerness=SEMANTIC_EAGERNESS if turn_detection == 'semantic_vad' else None,
              barge_in='participant_interim_text' if participant_stt else 'mixed_input')
         rt = asyncio.create_task(agent.run())
@@ -564,6 +578,7 @@ async def run(args):
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(sig)
         report = {'session_id': session_id, 'exit_reason': reason, 'transport': transport_name,
+                  'voice_provider': voice_provider,
                   'configured_duration_seconds': args.seconds,
                   'remote_audibility_verified': False,
                   'model': agent.model, 'audio': audio.diagnostics(), 'transcript_records': len(ledger.records),

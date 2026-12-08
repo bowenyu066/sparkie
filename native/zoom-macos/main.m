@@ -531,10 +531,9 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     ZoomSDKError mute = [settings enableMuteMicJoinVoip:YES];
     printf("MUTE_ON_JOIN result=%d\n", mute);
     if (!settings || mute != ZoomSDKError_Success) { self.exitCode = 1; [self shutdown]; return; }
-    // Admit the participant before connecting voice. Otherwise the SDK can
-    // start CoreAudio on its main thread before our external microphone exists.
-    ZoomSDKError autoAudio = [settings enableAutoJoinVoip:!self.voice];
-    printf("AUTO_JOIN_VOIP result=%d enabled=%d\n", autoAudio, !self.voice);
+    // Both receiver modes configure meeting playback before connecting audio.
+    ZoomSDKError autoAudio = [settings enableAutoJoinVoip:NO];
+    printf("AUTO_JOIN_VOIP result=%d enabled=0\n", autoAudio);
     if (autoAudio != ZoomSDKError_Success) { self.exitCode = 1; [self shutdown]; return; }
     ZoomSDKMeetingService *meeting = [[ZoomSDK sharedSDK] getMeetingService];
     meeting.delegate = self;
@@ -561,7 +560,7 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
     join.password = self.config[@"meeting_password"];
     join.displayName = self.config[@"display_name"];
     join.isNoVideo = YES;
-    join.isNoAudio = self.voice;
+    join.isNoAudio = YES;
     ZoomSDKError joined = [meeting joinMeeting:join];
     printf("JOIN_REQUEST result=%d\n", joined);
     self.config = @{};
@@ -585,6 +584,14 @@ static void bridge_user_audio(ZoomSDKAudioRawData *data, unsigned userID) {
         self.inMeeting = YES;
         printf("In Meeting Now...\n");
         ZoomSDKMeetingActionController *actions = [[[ZoomSDK sharedSDK] getMeetingService] getMeetingActionController];
+        // The SDK's speaker can feed a second copy of the meeting into a nearby
+        // microphone. Disable only SDK playout, before starting the audio call.
+        ZoomSDKError playback = actions ? [actions enablePlayMeetingAudio:NO] : ZoomSDKError_Failed;
+        if (playback == ZoomSDKError_Success && [actions isPlayMeetingAudioEnabled]) playback = ZoomSDKError_Failed;
+        printf("MEETING_PLAYBACK_OFF result=%d\n", playback);
+        if (playback != ZoomSDKError_Success) {
+            self.exitCode = 1; [self shutdown]; return;
+        }
         if (self.voice) {
             // Install the virtual microphone before unmuting; the physical mic is never opened.
             ZoomSDKRawDataAudioSourceController *source = nil;

@@ -3,9 +3,11 @@
 Each task gets its own app-server process and one thread, so several tasks run in parallel. The
 conversation follows the Claude worker's protocol (claude_worker.py): interim reports in
 sparkie-interim blocks, time checks when the room has heard nothing, revisions of a running task,
-one push to keep going after a provisional answer. A message sent while a turn runs is steered into
-that turn (turn/steer); one sent between turns starts the next turn. Codex echoes each message as a
-userMessage item carrying our client id, which is how the worker knows a revision was read.
+one push to keep going after a provisional answer. A time check sent while a turn runs is steered into
+that turn (turn/steer). A revision interrupts the running turn instead, so that nothing the old brief
+started (a command, a send) carries on, and only the latest revision starts the next turn on the same
+thread, which still holds what was found so far. Codex echoes each message as a userMessage item
+carrying our client id, which is how the worker knows a revision was read.
 
 Access:
   full      no sandbox, never asks for approval. Without the owner's accounts it starts clean: no
@@ -22,6 +24,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 import tempfile
 from uuid import uuid4
 
@@ -60,8 +63,11 @@ CLEAN_NOTE = (
     "accounts, browser or computer-use tools. If the request needs them, say so plainly as your blocker.")
 
 # Codex features a meeting worker never uses: helper agents (while one runs the worker cannot read a
-# time check or write a report), goals, and the owner's memories, which a meeting task must not change.
-ALWAYS_OFF = {'features.multi_agent': False, 'features.goals': False, 'features.memories': False}
+# time check or write a report), goals, the owner's memories, which a meeting task must not change, and
+# persistent terminals, which are built to outlive the turn that opened them, so that every command is a
+# plain child of the app-server that _kill_commands can find.
+ALWAYS_OFF = {'features.multi_agent': False, 'features.goals': False, 'features.memories': False,
+              'features.unified_exec': False}
 CLEAN_OFF = {'features.apps': False, 'features.plugins': False, 'features.hooks': False,
              'features.computer_use': False, 'features.browser_use': False, 'features.in_app_browser': False}
 ITEM_LABELS = {'commandExecution': 'running commands', 'fileChange': 'editing files',
@@ -71,9 +77,105 @@ ITEM_LABELS = {'commandExecution': 'running commands', 'fileChange': 'editing fi
 LOGIN_ERROR = re.compile(r'\b(log ?in|sign ?in|authenticat\w*|unauthori[sz]ed|401)\b|(access|refresh) token|token (has )?expired', re.I)
 
 
+# Codex's own helper programs (codex-code-mode-host and the like), which it starts when a turn first needs
+# them. Codex itself is not among them: a nested `codex exec` a command started is the brief's work.
+CODEX_PROGRAM = re.compile(r'^codex-(?:code-mode-host|[\w-]*-(?:host|helper|sandbox|proxy))$')
+
+
+def _process_table():
+    """pid -> (parent pid, process group, executable path) for every process, or None if ps fails twice:
+    not knowing what runs is not the same as nothing running."""
+    for _ in range(2):
+        try:
+            result = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid=,comm='], capture_output=True,
+                                    text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and result.stdout.strip():
+            out = result.stdout
+            break
+    else:
+        return None
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and all(part.isdigit() for part in parts[:3]):
+            table[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3] if len(parts) > 3 else '')
+    return table
+
+
+def _below(pid, table):
+    children = {}
+    for child, (parent, _, _) in table.items():
+        children.setdefault(parent, []).append(child)
+    found, stack = [], [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            found.append(child)
+            stack.append(child)
+    return found
+
+
+def _kill_groups(groups):
+    # Whole process groups only, never single pids: a group's id stays taken while any member lives, so
+    # this cannot hit a stranger the way a pid that was reused since the table was read could.
+    for group in set(groups) - {0, 1, os.getpgrp()}:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(group, signal.SIGKILL)
+
+
+def _children(pid):
+    """What runs directly under the app-server now (connectors and helpers started with the thread), or
+    None if that cannot be read."""
+    table = _process_table()
+    return None if table is None else {child for child, (parent, _, _) in table.items() if parent == pid}
+
+
+def _kill_commands(pid, spare=frozenset()):
+    """Stop the work the app-server `pid` started since `spare` was taken, with everything under it.
+
+    Codex runs each command as a child of the app-server that leads a process group of its own (zsh
+    may exec the command itself, so the child need not look like a shell). Neither interrupting a turn
+    nor killing the app-server's group reaches it, so a revised task's old command would otherwise run
+    to its end. Codex's own programs, connectors that were there before the work, and anything in the
+    app-server's own group are left alone. (A connector that restarted in the middle of the task as a
+    group of its own would look like work and be stopped; none has been seen to do that.)"""
+    table = _process_table()
+    if spare is None or table is None:
+        return  # without knowing what was there before, or what runs now, a connector could be hit
+    own = table.get(pid, (0, pid, ''))[1]
+    leaders = [child for child, (parent, group, program) in table.items()
+               if parent == pid and child not in spare and group == child and group != own
+               and not CODEX_PROGRAM.match(os.path.basename(program))]
+    _kill_groups({table[p][1] for leader in leaders for p in [leader] + _below(leader, table)} - {own})
+
+
 def _kill_group(process):
+    """End of a task: every process group under the app-server, then its own group. The app-server is
+    frozen first so it cannot start anything new while they are found. A process that a command left
+    in the background on purpose has already been handed to launchd and stays."""
+    pid = process.pid
+    if process.returncode is None:
+        # Its own group (it leads one: it was started in a new session) holds its helpers too.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGSTOP)
+        # Freeze every group under it, again until no new one appears (a command may have started one
+        # between two reads), and only then kill them all.
+        stopped = set()
+        for _ in range(5):
+            table = _process_table()
+            if table is None:
+                break
+            new = {table[p][1] for p in _below(pid, table)} - {pid, 0, 1, os.getpgrp()} - stopped
+            if not new:
+                break
+            for group in new:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, signal.SIGSTOP)
+            stopped |= new
+        _kill_groups(stopped)
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -173,6 +275,7 @@ class CodexTaskWorker:
 
     def __init__(self, model=None, effort=None, timeout=None, workspace=None, executable=None,
                  spawn=asyncio.create_subprocess_exec, kill=_kill_group, max_parallel=None,
+                 list_children=_children, kill_commands=_kill_commands,
                  first_report=FIRST_REPORT_SECONDS, next_report=NEXT_REPORT_SECONDS,
                  report_grace=REPORT_GRACE_SECONDS, startup=STARTUP_SECONDS):
         self.model = model or DEFAULT_CODEX_MODEL
@@ -183,6 +286,7 @@ class CodexTaskWorker:
         self.workspace = Path(workspace or Path.cwd()).resolve()
         self.executable = executable
         self.spawn, self.kill = spawn, kill
+        self.list_children, self.kill_commands = list_children, kill_commands
 
     @staticmethod
     def instructions(access, accounts):
@@ -227,6 +331,7 @@ class CodexTaskWorker:
             env = dict(os.environ)
             # Bill through the CLI login, never through an API key exported for the voice.
             env.pop('OPENAI_API_KEY', None)
+            env.pop('TINKER_API_KEY', None)
             try:
                 process = await self.spawn(executable, 'app-server', stdin=asyncio.subprocess.PIPE,
                                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -235,18 +340,25 @@ class CodexTaskWorker:
             except OSError:
                 raise ProviderError('codex_unavailable') from None
             server = AppServer(process)
+            finished = False
             try:
                 output_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 progress(progress='Starting the Codex worker', backend=self.backend, model=model,
                          agent_pid=process.pid, output_directory=str(output_directory))
-                return await asyncio.wait_for(
+                result = await asyncio.wait_for(
                     self._converse(server, Path(directory), output_directory, request, transcript, progress,
                                    updates, initial_revision, access, model, accounts), self.timeout)
+                finished = True
+                return result
             except TimeoutError:
                 raise ProviderError('codex_timeout') from None
             except RpcError as exc:
                 raise ProviderError(_failure_code({'message': str(exc)} if str(exc) != 'codex_exited' else 'codex_exited')) from None
             finally:
+                if not finished:
+                    # Failed or stopped: refuse revisions now, before the cleanup below yields, so none is
+                    # accepted for a worker that is going away and then reported failed with the old error.
+                    progress(updates_closed=True)
                 # Kill first, before any await a cancellation could interrupt: the whole group, since a
                 # command it started may still run.
                 self.kill(process)
@@ -270,8 +382,13 @@ class CodexTaskWorker:
         thread = (started_thread.get('thread') or {}).get('id')
         if not thread:
             raise ProviderError('codex_failed')
+        # What already runs (the owner's connectors) is not the brief's work and survives a revision.
+        server_pid = server.process.pid
+        children = await asyncio.to_thread(self.list_children, server_pid)
+        before_work = None if children is None else frozenset(children)
 
         clock = asyncio.get_running_loop().time
+        reader = listener = None
         started = last_report = clock()
         interims = checks = continuations = 0
         due = started + self.first_report if self.first_report else None
@@ -294,14 +411,27 @@ class CodexTaskWorker:
             nonlocal turn, held, final
             message_id = str(uuid4())
             body = {'threadId': thread, 'input': [{'type': 'text', 'text': text}], 'clientUserMessageId': message_id}
+            if revised and turn is not None:
+                # Stop the old brief's turn; the revision starts the next turn once this one reports that
+                # it ended. A refusal means it is ending anyway.
+                held = (text, revision)
+                with contextlib.suppress(RpcError):
+                    await call('turn/interrupt', {'threadId': thread, 'turnId': turn})
+            if revised:
+                # Codex leaves a turn's commands running after it ends or is interrupted: stop the old
+                # brief's work here before the revision starts.
+                await asyncio.to_thread(self.kill_commands, server_pid, before_work)
+                if held == (text, revision):
+                    return None
+                if (updates is not None and not updates.empty()) or (listener is not None and listener.done()):
+                    # A newer revision came in during the cleanup: it, not this one, starts the next turn.
+                    return None
             if turn is not None:
                 try:
                     await call('turn/steer', {**body, 'expectedTurnId': turn})
                 except RpcError:
-                    # The turn ended before the message got in. A revision waits for the next turn; a
-                    # time check is moot, since the turn's own result is on its way.
-                    if revised:
-                        held = (text, revision)
+                    # The turn ended before the message got in: a time check is moot, since the turn's
+                    # own result is on its way.
                     return None
                 unacked[message_id] = (text, revision, revised, turn, False)
             else:
@@ -327,6 +457,12 @@ class CodexTaskWorker:
                                   'output_directory': str(output_directory)}, ensure_ascii=False)
             await post(REVISED + payload if revised else payload, revision, revised)
 
+        def latest(update):
+            # Only the newest revision is worth sending: anything queued behind it replaces it.
+            while updates is not None and not updates.empty():
+                update = updates.get_nowait()
+            return update
+
         async def keep_going():
             nonlocal last_report, grace, due
             await post(KEEP_GOING, revision, False)
@@ -335,7 +471,11 @@ class CodexTaskWorker:
             if self.next_report and checks < MAX_TIME_CHECKS:
                 due = clock() + self.next_report
 
-        await send(request, transcript, revision, False)
+        # A revision that arrived while the thread was starting replaces the brief before anything runs.
+        first_revised = updates is not None and not updates.empty()
+        if first_revised:
+            request, transcript, revision = latest(updates.get_nowait())
+        await send(request, transcript, revision, first_revised)
         reader = asyncio.create_task(server.notifications.get())
         listener = asyncio.create_task(updates.get()) if updates is not None else None
         try:
@@ -345,10 +485,11 @@ class CodexTaskWorker:
                 await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED,
                                    timeout=None if wake is None else max(0.0, wake - clock()))
                 if listener is not None and listener.done():
-                    request, transcript, revision = listener.result()
+                    request, transcript, revision = latest(listener.result())
                     listener = asyncio.create_task(updates.get())
                     await send(request, transcript, revision, True)
-                    progress(progress='Update sent to the running worker', update_delivery='sent')
+                    progress(progress='Revision sent; the worker stops its current step to take it up',
+                             update_delivery='sent')
                     restart_reports()
                     continue
                 # Report deadlines are checked on every pass, not only when Codex is quiet: a stream of
@@ -424,8 +565,14 @@ class CodexTaskWorker:
                                 if entry[3] == ended and entry[2] and not entry[4]]
                     for key in [key for key, entry in unacked.items() if entry[3] == ended]:
                         del unacked[key]
-                    if updates is not None and not updates.empty():
-                        request, transcript, revision = updates.get_nowait()
+                    # A revision taken off the queue while this pass awaited something else (a time check)
+                    # counts too: the old turn's answer must never stand in for it.
+                    pending = None
+                    if listener is not None and listener.done():
+                        pending = listener.result()
+                        listener = asyncio.create_task(updates.get())
+                    if pending is not None or (updates is not None and not updates.empty()):
+                        request, transcript, revision = latest(pending)
                         held = None
                         await send(request, transcript, revision, True)
                         restart_reports()
@@ -469,6 +616,10 @@ class CodexTaskWorker:
                     progress(progress='Codex returned a result', updates_closed=True,
                              result_status='provisional' if provisional else 'confirmed', usage=usage)
                     return result
+        except BaseException:
+            # Before the cleanup below yields: no revision may be accepted for a worker that is ending.
+            progress(updates_closed=True)
+            raise
         finally:
             for task in (reader, listener):
                 if task is not None and not task.done():

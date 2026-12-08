@@ -277,7 +277,16 @@ export function localApi(port = 5178) {
             return send(200, { records: data.split('\n').filter(Boolean).map(line => JSON.parse(line)) });
           }
           if (req.method === 'GET' && req.url === '/config') {
-            const { stdout } = await runFile(python, ['-c', 'from dotenv import load_dotenv; import os,json; load_dotenv(); print(json.dumps({k:bool(os.getenv(k)) for k in ["OPENAI_API_KEY","DEEPGRAM_API_KEY"]}))'], { cwd: root, timeout: 5000 });
+            const code = `import json, os
+from dotenv import load_dotenv
+from sparkie.voice_config import macos_tts_available, voice_configuration
+load_dotenv()
+provider, _, keys = voice_configuration()
+checks = {key: bool(os.getenv(key)) for key in keys}
+if provider == 'tinker':
+    checks['MACOS_TTS'] = macos_tts_available()
+print(json.dumps(checks))`;
+            const { stdout } = await runFile(python, ['-c', code], { cwd: root, timeout: 5000 });
             return send(200, JSON.parse(stdout));
           }
           if (req.method === 'GET' && req.url === '/devices') {

@@ -85,8 +85,8 @@ class ParticipantEars:
                         idle += .1
                         if idle >= self.idle_seconds:
                             return
-                        # Zoom can omit silent callbacks. Semantic VAD still needs
-                        # elapsed audio, paced in real time, to finish its decision.
+                        # Zoom can omit silent callbacks. Feed quiet audio in real
+                        # time so the provider can end the turn before idle cleanup.
                         yield AudioFrame(0, b'\0\0' * 3200)
                         cursor += 3200
                         continue
