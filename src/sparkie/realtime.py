@@ -220,6 +220,11 @@ def _narrating(clause):
             or bool(PREAMBLE_NARRATION.match(clause)))
 
 
+def _unfinished(text):
+    """A line transcription cut off ("Sparkie...") or a fragment too short to stand alone ("Hang on.")."""
+    return text.rstrip().endswith(('...', '…')) or len(text.split()) <= 3
+
+
 def preamble_verdict(text, final):
     """'release' when the item says something beyond narrating what Sparkie is about to do, 'suspect' while
     every clause so far only acknowledges, narrates or asks to wait, None while the opening is still unknown."""
@@ -493,7 +498,7 @@ class RealtimeAgent:
         self.response_pending = False
         self.user_speaking = False
         self.speech_starts = 0         # human speech onsets so far, to tell what a reply could have heard
-        self.last_human_line = None    # (speaker_id, spoken_at, sequence) of the latest final human line
+        self.last_human_line = None    # (speaker_id, spoken_at, sequence, text) of the latest final human line
         self.answered_starts = {}      # sequence of an answered turn -> speech_starts when its reply was asked for
         self.answered_context = {}     # sequence of an answered turn -> transcript lines in context at that moment
         self.fragment_of = {}          # sequence of a merged or covered piece of a split request -> its first piece
@@ -777,15 +782,16 @@ class RealtimeAgent:
             return
         # Snapshot before appending current; rejected discussion is context too.
         context = [dict(entry) for entry in self.wake_context]
-        # Transcription often splits one utterance ("Sparkie..." / "what time is the handoff?"): the line just
-        # before, from the same speaker moments earlier, is judged with this one, and a reply to it covers this.
+        # Transcription often splits one utterance ("Sparkie..." / "what time is the handoff?"): an unfinished
+        # line just before, from the same speaker moments earlier, is judged with this one, and a reply to it
+        # covers this. A finished sentence stays context: with one mixed stream every speaker is unknown.
         last, continues = self.last_human_line, None
         if (last is not None and last[0] == speaker_id and float('inf') not in (last[1], sequence[0]) and
-                sequence[0] - last[1] <= SAME_TURN_MS):
+                sequence[0] - last[1] <= SAME_TURN_MS and _unfinished(last[3])):
             continues = last[2]
         if context and context[-1]['role'] == 'human':
             context[-1]['same_turn'] = continues is not None
-        self.last_human_line = (speaker_id, sequence[0], sequence)
+        self.last_human_line = (speaker_id, sequence[0], sequence, text)
         if self.wake_router is not None:
             self.wake_context.append({'role': 'human', 'text': text,
                                       'speaker': speaker, 'speaker_id': speaker_id})
