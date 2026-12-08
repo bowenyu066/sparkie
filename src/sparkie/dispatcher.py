@@ -76,6 +76,13 @@ HELD_EXPIRY_SECONDS = 600.0   # a plan held for its cue (deliver_when) waits at 
 MAX_CONDITIONS = 3            # drop_if conditions per plan
 MAX_CONDITION = 160
 MAX_UNANSWERED_SECONDS = 10.0
+# Plan watch wording and threshold, chosen on the PITCH benchmark (dev split): "said or settled"
+# dropped plans whenever someone merely raised the topic; dropping a useful plan costs more than keeping a
+# pointless one, so a drop needs 0.7; and a cue releases a plan only on the line it answers.
+PLAN_SETTLED = ('someone already gave the information Sparkie plans to add (raising the topic, or making the '
+                "point Sparkie's message responds to, does not count).")
+PLAN_FITS = "Sparkie's planned message would respond directly to the NEW line."
+DROP_AT = 0.7
 MUTE_SECONDS = 600.0          # how long Sparkie holds back after the room asks it to
 UNPROMPTED = ('offer', 'question', 'info', 'fact_correction')  # what "hold back" silences; results and corrections of itself still go
 ACTIVE_TASK = ('queued', 'running')
@@ -237,6 +244,8 @@ FAST_SPEAK = """- Every speak request is a plan that fast checks watch, line by 
   the plan until the cue, for something that matters later rather than now: "the room returns to choosing the
   Python version", "the room is about to decide on the venue", or "someone asks the room about Kresge's
   capacity" with "unanswered_for_s": 3 to let people answer first. A held plan waits up to ten minutes.
+  Name ONE event that a single new line can show, the line right before Sparkie should speak: the exact
+  question, need or claim the message answers, not a broad topic and not alternatives joined by "or".
 - An offer needs "on_yes": {"title": "<deliverable>", "brief": "<self-contained brief>", optional "model",
   optional "ask": "<one question>"}: the worker code starts the moment the right person says yes, so nobody
   waits for you. Give "ask" only when the brief truly depends on one answer ("Just the main hall, or all
@@ -1255,19 +1264,19 @@ class Dispatcher:
     def _plan_watch(self, request, upto):
         """Drop a plan the room made wrong or pointless; release a held one when its cue happens."""
         item = self.items.get(request.item_id) or {}
-        questions = {'settled': 'someone already said or settled what Sparkie plans to say.'}
+        questions = {'settled': PLAN_SETTLED}
         questions.update({f'drop{i}': c for i, c in enumerate(request.conditions)})
         if request.cue:
-            questions['cue'] = request.cue
+            questions.update(cue=request.cue, fits=PLAN_FITS)
 
         def act(answers, last):
-            fired = [key for key in answers if key != 'cue' and holds(answers, key)]
+            fired = [key for key in answers if key not in ('cue', 'fits') and answers[key] >= DROP_AT]
             if fired:
                 request.dropped = 'settled' if fired[0] == 'settled' else 'drop_if: ' + request.conditions[int(fired[0][4:])]
                 self.emit('fast_plan_dropped', request_id=request.request_id, item_id=request.item_id,
                           reason=request.dropped, line=last)
                 self.watcher.drop(request.watch)
-            elif request.cue and not request.cued and holds(answers, 'cue'):
+            elif request.cue and not request.cued and holds(answers, 'cue') and holds(answers, 'fits'):
                 request.cued = True
                 self.emit('fast_plan_cued', request_id=request.request_id, item_id=request.item_id, line=last)
         return Watch(f'plan:{request.request_id}',

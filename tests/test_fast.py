@@ -16,14 +16,14 @@ from test_dispatcher_work import BLOCKER, FIX, SPEAK, AnswerWorker, FakeVoice, S
 
 
 class FakeFast:
-    """Answers 1.0 for a statement when its rule's words are in the NEW lines, else 0.0."""
+    """Answers a rule's probability (1.0 unless given) for a statement when its words are in the NEW lines, else 0.0."""
     model, timeout = 'fake-fast', 1.0
 
     def __init__(self):
         self.rules, self.calls, self.fail = [], [], False
 
-    def when(self, key, words):
-        self.rules.append((key, words.lower()))
+    def when(self, key, words, p=1.0):
+        self.rules.append((key, words.lower(), p))
 
     async def ask(self, state, questions):
         await asyncio.sleep(0)
@@ -31,7 +31,8 @@ class FakeFast:
         if self.fail:
             raise FastModelError('timeout')
         new = state.split('NEW lines:\n', 1)[1].lower()
-        return {key: 1.0 if any(k == key and words in new for k, words in self.rules) else 0.0 for key in questions}
+        return {key: max([p for k, words, p in self.rules if k == key and words in new], default=0.0)
+                for key in questions}
 
     async def close(self):
         pass
@@ -132,8 +133,21 @@ class FastCheckTests(unittest.IsolatedAsyncioTestCase):
         self.voice.requests[0].done('not_delivered', self.voice.requests[0].check())
         self.assertEqual(self.dispatcher.pending, {})
 
+    async def test_an_unsure_drop_keeps_the_plan(self):
+        self.fast.when('drop0', 'already know', p=.6)  # dropping a useful plan costs more than a late one
+        await self.plan(OFFER)
+        await self.line('Bo', 'Maybe I already know, not sure.')
+        self.assertIsNone(self.voice.requests[0].check())
+
+    async def test_a_cue_line_the_plan_does_not_answer_keeps_it_held(self):
+        self.fast.when('cue', 'seats')
+        await self.plan({**OFFER, 'deliver_when': {'cue': 'someone asks how many people Hall A seats'}})
+        await self.line('Mei', 'Hall A seats are comfy, by the way.')
+        self.assertEqual(self.voice.requests[0].check(), 'wait')
+
     async def test_a_held_plan_waits_for_its_cue_and_lets_the_room_answer_first(self):
         self.fast.when('cue', 'how many seats')
+        self.fast.when('fits', 'how many seats')
         await self.plan({**OFFER, 'deliver_when': {'cue': 'someone asks how many people Hall A seats',
                                                    'unanswered_for_s': 3}})
         request = self.voice.requests[0]
@@ -317,6 +331,16 @@ class FastModelTests(unittest.IsolatedAsyncioTestCase):
         fast.fail = True
         with self.assertRaises(WakeRouterError):
             await router.classify('Sparkie?', speaker='Bo')
+
+    async def test_a_turn_split_in_two_is_judged_whole(self):
+        fast = FakeFast()
+        fast.when('respond', 'sparkie...')  # only the first half names Sparkie
+        router = FastWakeRouter(fast)
+        first = {'role': 'human', 'speaker': None, 'text': "Wait, everyone's talking. Sparkie...", 'same_turn': True}
+        self.assertEqual(await router.classify('What time is the handoff?', context=[first]), 'accept')
+        self.assertIn("NEW lines:\nUnknown: Wait, everyone's talking. Sparkie...\nUnknown speaker: What time", fast.calls[-1][0])
+        self.assertEqual(await router.classify('What time is the handoff?', context=[{**first, 'same_turn': False}]),
+                         'reject', 'a line from earlier is context, not part of this turn')
 
 
 class ReactionTests(unittest.TestCase):

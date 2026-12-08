@@ -878,6 +878,67 @@ class SemanticWakeTests(unittest.IsolatedAsyncioTestCase):
         await self.activity('stopped', 'zoom:20:1')
         self.assertEqual(self.creates(), 1)
 
+    async def test_a_line_right_after_the_same_speaker_is_marked_as_the_same_turn(self):
+        async def final(ident, speaker, text, spoken_at):
+            await self.agent.human_transcript(dict(text=text, event_id=ident, meeting_id='m', is_final=True,
+                                                   source='human', speaker_id=speaker, timestamp_ms=spoken_at))
+            _, future = await self.router.calls.get()
+            await self.settle(future, 'reject')
+        await final('a', 'zoom:10', 'Wait. Sparkie...', 10_000)
+        await final('b', 'zoom:10', 'What time is the handoff?', 13_000)  # STT split one utterance
+        await final('c', 'zoom:20', 'At four.', 15_000)                   # another speaker
+        await final('d', 'zoom:20', 'Anyway, lunch.', 30_000)             # long after
+        self.assertEqual([i['context'][-1]['same_turn'] for i in self.router.inputs[1:]], [True, False, False])
+
+    async def accept_at(self, ident, text, spoken_at, speaker='zoom:10'):
+        await self.agent.human_transcript(dict(text=text, event_id=ident, meeting_id='m', is_final=True,
+                                               source='human', speaker_id=speaker, timestamp_ms=spoken_at))
+        _, future = await self.router.calls.get()
+        await self.settle(future, 'accept')
+
+    async def test_the_rest_of_a_split_request_is_covered_by_the_reply_already_asked_for(self):
+        await self.accept_at('a', 'Do the math for us.', 10_000)  # answered at once: nobody is talking
+        await self.accept_at('b', "What's the total, Sparkie?", 12_000)  # its final words came after the request
+        self.assertEqual(self.creates(), 1)
+        self.assertIn('covered_by_reply', [v.get('reason') for k, v in self.events if k == 'zoom_addressed_turns_dropped'])
+
+    async def test_a_question_after_a_bare_call_still_gets_its_answer(self):
+        await self.accept_at('a', 'Sparkie?', 10_000)
+        await self.finish(self.agent.response_id or 'r1')
+        await self.activity('started')  # the speaker goes on after the reply was asked for
+        await self.activity('stopped')
+        await self.accept_at('b', 'Which Friday does that leave us?', 14_000)  # spoken after the reply was asked for
+        self.assertEqual(self.creates(), 2)
+
+    async def test_halves_of_a_split_request_waiting_for_the_floor_go_out_as_one(self):
+        await self.activity('started', 'zoom:20:1')
+        await self.accept_at('a', 'Wait. Sparkie...', 10_000)
+        await self.accept_at('b', 'What time is the handoff?', 12_000)
+        self.assertEqual(len(self.agent.addressed), 1)
+        await self.activity('stopped', 'zoom:20:1')
+        self.assertEqual(self.creates(), 1)
+        self.assertIn('Sparkie... What time is the handoff?', self.notes()[-1])
+
+    async def test_a_queued_turn_goes_stale_once_the_room_moves_on(self):
+        await self.activity('started', 'zoom:20:1')  # no gap in the talk: the reply has to wait
+        await self.accept('Sparkie, book Hall A.', 'a')
+        for ident in ('b', 'c'):  # two later lines that were not for Sparkie
+            await self.transcript(f'Ordinary discussion {ident}.', ident=ident, speaker='zoom:20')
+            _, future = await self.router.calls.get()
+            await self.settle(future, 'reject')
+        self.assertFalse(self.agent.addressed)
+        await self.activity('stopped', 'zoom:20:1')
+        self.assertEqual(self.creates(), 0)
+
+    async def test_one_line_in_between_keeps_the_queued_turn(self):
+        await self.activity('started', 'zoom:20:1')
+        await self.accept('Sparkie, book Hall A.', 'a')
+        await self.transcript('Good idea.', ident='b', speaker='zoom:20')
+        _, future = await self.router.calls.get()
+        await self.settle(future, 'reject')
+        await self.activity('stopped', 'zoom:20:1')
+        self.assertEqual(self.creates(), 1)
+
     async def test_an_explicit_mute_drops_queued_turns(self):
         await self.activity('started', 'zoom:20:1')
         await self.accept('Sparkie, book Hall A.', 'a')

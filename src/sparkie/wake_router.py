@@ -354,9 +354,12 @@ class FastWakeRouter:
         parts = ['Sparkie is an AI teammate taking part in a live meeting by voice. '
                  'It answers only when a turn calls for it.']
         earlier = list(context)[-CONTEXT_TURNS:]
+        new = [{'speaker': speaker or 'Unknown speaker', 'text': text}]
+        if earlier and earlier[-1].get('same_turn'):
+            new.insert(0, earlier.pop())  # the first half of a turn that transcription split in two
         if earlier:
             parts.append('Earlier lines (already handled):\n' + '\n'.join(map(show, earlier)))
-        parts.append('NEW lines:\n' + show({'speaker': speaker or 'Unknown speaker', 'text': text}))
+        parts.append('NEW lines:\n' + '\n'.join(map(show, new)))
         try:
             answers = await self.fast.ask('\n\n'.join(parts), scoped(self.QUESTIONS))
         except FastModelError as exc:
