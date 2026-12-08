@@ -15,6 +15,59 @@ from sparkie.task_center import TaskCenter, TranscriptLedger
 from sparkie.realtime import RealtimeAgent
 
 
+class CodexRevisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_running_revision_reaps_old_process_and_keeps_its_task_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / 'codex'
+            executable.write_text('#!' + str(Path(sys.executable).resolve()) + '\n' + r'''
+import json, os, sys, time
+from pathlib import Path
+
+os.chdir(sys.argv[sys.argv.index('--cd') + 1])
+payload = json.loads(sys.stdin.read().rsplit('\n', 1)[-1])
+request = payload['request']
+with Path('calls.jsonl').open('a') as log:
+    log.write(json.dumps({'request': request, 'pid': os.getpid(),
+                         'transcript': json.loads(Path(payload['complete_transcript_file']).read_text())}) + '\n')
+if request == 'original':
+    time.sleep(30)
+path = Path(sys.argv[sys.argv.index('--output-last-message') + 1])
+path.write_text('Verified ' + request)
+''')
+            executable.chmod(0o700)
+            calls_path = root / 'calls.jsonl'
+            ledger = TranscriptLedger(root / 'ledger')
+            center = TaskCenter(ledger, CodexTaskWorker(workspace=root), lambda *args, **fields: None)
+            try:
+                with patch('sparkie.task_workers.shutil.which', return_value=str(executable)):
+                    task_id = center.submit('original', artifact_title='Decision memo')['task_id']
+                    async with asyncio.timeout(5):
+                        while not calls_path.exists() or not calls_path.read_text().endswith('\n'):
+                            await asyncio.sleep(.01)
+                    old_pid = json.loads(calls_path.read_text())['pid']
+                    queued_id = center.submit('unrelated')['task_id']
+                    ledger.append({'text': 'Use the lower budget.'})
+                    update = center.update(task_id, 'changed')
+                    self.assertEqual((update['task_id'], update['status'], update['revision']),
+                                     (task_id, 'running', 1))
+                    center.update(task_id, 'latest')
+                    await asyncio.wait_for(asyncio.gather(*center.runners.values()), 5)
+                calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+                self.assertEqual([call['request'] for call in calls], ['original', 'latest', 'unrelated'])
+                self.assertEqual(calls[1]['transcript'], [{'text': 'Use the lower budget.'}])
+                job = center.status(task_id)
+                self.assertEqual((job['status'], job['result'], job['artifact_title'], job['applied_revision']),
+                                 ('completed', 'Verified latest', 'Decision memo', 2))
+                self.assertEqual([center.notifications.get_nowait()['task_id'] for _ in range(2)],
+                                 [task_id, queued_id])
+                self.assertTrue(center.notifications.empty())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(old_pid, 0)
+            finally:
+                await center.close()
+
+
 class ConfigurationTests(unittest.TestCase):
     def test_default_and_explicit_backend_models(self):
         with patch.dict(os.environ, {}, clear=True):

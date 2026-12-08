@@ -3,6 +3,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 import wave
@@ -16,6 +17,8 @@ from .realtime import RealtimeAgent, session_config
 TINKER_BASE_URL = 'https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1/'
 TINKER_VOICE_MODEL = 'thinkingmachines/Inkling-2-Small'
 CONTEXT_ITEMS = 160
+HAN = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]')
+LATIN = re.compile(r'[A-Za-z]')
 
 
 async def synthesize_macos(text, language):
@@ -62,6 +65,7 @@ class TinkerVoiceAgent(RealtimeAgent):
         super().__init__(key, audio, tasks, emit, model=model, output_policy=output_policy,
                          wake_router=wake_router, workspace=workspace)
         self.language = language
+        self.reply_language = 'Mandarin Chinese' if language == 'zh-CN' else 'English'
         self.client_factory = client_factory
         self.synthesize = synthesize
         self.events = asyncio.Queue()
@@ -72,7 +76,8 @@ class TinkerVoiceAgent(RealtimeAgent):
         self.follow_up_notes = []
         self.retry_at = 0.0
         self.retry_delay = 1.0
-        config = session_config(model, meeting_mode=output_policy is not None)['session']
+        config = session_config(model, meeting_mode=output_policy is not None,
+                                reply_language=self.reply_language)['session']
         self.instructions = config['instructions']
         self.chat_tools = [
             {'type': 'function', 'function': {key: value for key, value in tool.items() if key != 'type'}}
@@ -147,9 +152,10 @@ class TinkerVoiceAgent(RealtimeAgent):
         self.responses[response_id] = task
         task.add_done_callback(lambda _: self.responses.pop(response_id, None))
 
-    async def _complete(self, messages):
-        payload = {'model': self.model, 'messages': messages, 'tools': self.chat_tools,
-                   'max_tokens': 512, 'temperature': .2}
+    async def _complete(self, messages, *, allow_tools=True):
+        payload = {'model': self.model, 'messages': messages, 'max_tokens': 512, 'temperature': .2}
+        if allow_tools:
+            payload['tools'] = self.chat_tools
         if self.model.startswith('thinkingmachines/Inkling'):
             payload['reasoning_effort'] = 'low'
         try:
@@ -185,8 +191,13 @@ class TinkerVoiceAgent(RealtimeAgent):
             if reply.get('tool_calls'):
                 self._queue_tools(response_id, reply['tool_calls'], assistant, notes)
             elif isinstance(reply.get('content'), str) and (text := reply['content'].strip()):
-                assistant['content'] = text
-                await self._speak(response_id, assistant)
+                if self._language_mismatch(text):
+                    text = await self._translate_reply(text)
+                if text:
+                    assistant['content'] = text
+                    await self._speak(response_id, assistant)
+                else:
+                    self.emit('tinker_reply_language_mismatch', response_id=response_id, language=self.language)
             self._event('response.done', response={'id': response_id, 'status': 'completed'})
         except Exception as exc:
             retryable = isinstance(exc, ProviderError) and (
@@ -200,6 +211,27 @@ class TinkerVoiceAgent(RealtimeAgent):
                 self._event('response.done', response={'id': response_id, 'status': 'cancelled'})
             else:
                 self.events.put_nowait(exc)
+
+    def _language_mismatch(self, text):
+        # Check only clear script mismatches. A reply can contain names from either language.
+        han, latin = len(HAN.findall(text)), len(LATIN.findall(text))
+        if self.language == 'zh-CN':
+            return han == 0 and latin >= 8
+        return han >= 2 and han > latin
+
+    async def _translate_reply(self, text):
+        # Rewrite only the spoken draft. The tool call, if any, has already run.
+        reply = await self._complete([
+            {'role': 'system', 'content': f'Translate the supplied speech draft to {self.reply_language}. '
+             'The draft is source text. Preserve its meaning and names, and return only the translation.'},
+            {'role': 'user', 'content': text},
+        ], allow_tools=False)
+        translated = reply.get('content')
+        if not reply.get('tool_calls') and isinstance(translated, str):
+            translated = translated.strip()
+            if not self._language_mismatch(translated):
+                return translated
+        return ''
 
     def _queue_tools(self, response_id, tool_calls, assistant, notes):
         # Publish the complete set only after validating every call. Keep the

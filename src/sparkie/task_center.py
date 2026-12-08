@@ -310,7 +310,7 @@ class TaskCenter:
 
     def cancel(self, task_id):
         runner = self.runners.get(task_id)
-        if runner and not runner.done():
+        if runner and not runner.done() and not runner.cancelling():
             runner.cancel()
             job = self.jobs[task_id]
             job.update(status='cancelled', finished_at=time.time())
@@ -322,7 +322,8 @@ class TaskCenter:
         if self.warmup:
             self.warmup.cancel()
         for runner in self.runners.values():
-            runner.cancel()
+            if not runner.cancelling():
+                runner.cancel()
         # The whole voice session is ending: close the persistent process now,
         # rather than waiting for a turn cancellation to consume the web shutdown grace period.
         if hasattr(self.worker, 'close'):

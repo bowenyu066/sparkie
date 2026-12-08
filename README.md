@@ -64,7 +64,7 @@ You need:
 - An Apple Silicon Mac with Xcode and the Zoom Meeting SDK. The native build baseline is **SDK 7.1.5.84750 / Xcode 26.2**; see [macOS setup](docs/zoom-macos.md).
 - Python **3.11+**, [uv](https://docs.astral.sh/uv/), and Node.js **22.12+** with npm.
 - Zoom Meeting SDK credentials, a meeting to join, and credentials for the selected [voice provider](docs/realtime.md#tinker-voice-on-macos).
-- An installed, authenticated **Devin CLI** for the example configuration. Codex is also supported for background tasks.
+- An installed, authenticated **Claude CLI** for the example configuration. Codex and Devin are also supported for background tasks.
 
 ```bash
 uv sync --frozen
@@ -79,14 +79,16 @@ Edit the local, Git-ignored `.env`:
 
 | Setting | What to supply |
 | --- | --- |
-| `OPENAI_API_KEY` | Realtime voice and semantic turn detection |
+| `OPENAI_API_KEY` | Realtime voice with `SPARKIE_VOICE_PROVIDER=openai` (default) |
 | `TINKER_API_KEY` | macOS Tinker voice with `SPARKIE_VOICE_PROVIDER=tinker` |
-| `DEEPGRAM_API_KEY` | Human speech transcription |
+| `DEEPGRAM_API_KEY` | Transcription when using Tinker or `SPARKIE_STT=deepgram` |
 | `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET` | Meeting SDK app credentials |
 | `ZOOM_MEETING_ID`, `ZOOM_MEETING_PASSWORD` | Meeting number and passcode |
 | `ZOOM_MACOS_SDK_PATH` | SDK extraction root containing `ZoomSDK/ZoomSDK.framework` |
 
-The [example configuration](.env.example) selects Devin tasks, Gemini wake routing, semantic turn detection, and English transcription. Authenticate Devin with `devin auth login`; model availability depends on your account. For Zoom app authorization and any required join tokens, follow [manual setup](docs/manual-setup.md).
+Choose the foreground provider in `.env` or set `SPARKIE_VOICE_PROVIDER` for a single launch. For a Tinker setup
+with just Tinker and Deepgram credentials, set `SPARKIE_WAKE_ROUTER=rules`. The [example configuration](.env.example)
+uses Claude background tasks and OpenRouter wake routing. See [manual setup](docs/manual-setup.md) for Zoom authorization.
 
 ### 3. Build and join
 
@@ -121,10 +123,10 @@ The default join budget is **10 minutes**, including waiting for admission. The 
 | `SPARKIE_ZOOM_AUTO_WORKSPACE` | `1` | Start/reuse workspace services; set `0` to manage them yourself |
 | `SPARKIE_WORKSPACE_SERVER` | `127.0.0.1:8790` | Workspace backend address |
 | `SPARKIE_WEB_PORT` | `5178` | Workspace frontend port |
-| `SPARKIE_TASK_BACKEND` | `devin` in the template | Select `devin` or `codex` for background work |
-| `SPARKIE_WAKE_ROUTER` | `devin` in the template | Semantic routing; use `rules` for the local wake policy |
+| `SPARKIE_TASK_BACKEND` | `claude` | Select `claude`, `codex` or `devin` for background work |
+| `SPARKIE_WAKE_ROUTER` | `openrouter` in the template | Select `openrouter`, `devin` or local `rules` |
 
-Switching the task backend to Codex does not switch the wake router: semantic wake routing still uses a separate Devin process. Restart affected services after changing configuration.
+The foreground voice, wake router and background task backend have separate settings. Restart the voice session after changing configuration.
 
 If workspace startup fails, voice can continue without sharing. Check `.runtime/workspace-services/backend.log` and `frontend.log`; a fresh clone needs `npm --prefix frontend ci` before automatic startup. For admission, permissions, or audio problems, see [Zoom setup](docs/zoom-macos.md) and [Realtime operation](docs/realtime.md).
 

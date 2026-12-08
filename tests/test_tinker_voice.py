@@ -79,6 +79,19 @@ class TinkerVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assistant['reasoning_content'], 'A tool is needed.')
         self.assertEqual(json.loads(result['content'])['task_id'], 'task-1')
 
+    async def test_wrong_language_acknowledgement_is_translated_without_repeating_tool(self):
+        self.reply(tool_calls=[{'type': 'function', 'function': {
+            'name': 'delegate_task', 'arguments': '{"request":"Compare the venues","artifact_title":"Venues"}'}}])
+        self.reply(content='好，在做场地对比。')
+        self.reply(content='I’m comparing the venues.')
+        await self.human_turn('Compare the venues.')
+        transcript = await self.event('assistant_transcript')
+        self.assertEqual(transcript['text'], 'I’m comparing the venues.')
+        self.tasks.submit.assert_called_once_with('Compare the venues', artifact_title='Venues')
+        self.synthesize.assert_awaited_once_with('I’m comparing the venues.', 'en-US')
+        self.assertIn('Use English for all spoken replies', self.requests[1]['messages'][0]['content'])
+        self.assertNotIn('tools', self.requests[2])
+
     async def test_turn_can_interrupt_synthesis_before_playback(self):
         started, cancelled = asyncio.Event(), asyncio.Event()
 

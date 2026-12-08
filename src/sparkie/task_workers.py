@@ -1,5 +1,6 @@
 """CLI provider adapters for Realtime background tasks."""
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ from .task_artifacts import ARTIFACT_INSTRUCTIONS
 
 class CodexTaskWorker:
     backend = 'codex'
+    supports_updates = True
+
     def __init__(self, model='gpt-5.6-terra', timeout=None, workspace=None):
         self.model, self.timeout = model, timeout
         self.workspace = Path(workspace or Path.cwd()).resolve()
@@ -20,7 +23,37 @@ class CodexTaskWorker:
     async def run(self, request, transcript):
         return await self.run_with_progress(request, transcript, lambda **fields: None)
 
-    async def run_with_progress(self, request, transcript, progress):
+    async def run_with_progress(self, request, transcript, progress, *, updates=None, initial_revision=0):
+        if updates is None:
+            return await self._run_once(request, transcript, progress, initial_revision)
+        revision = initial_revision
+        while True:
+            # Keep the task's worker slot while stopping the obsolete invocation.
+            while not updates.empty():
+                request, transcript, revision = updates.get_nowait()
+            attempt = asyncio.create_task(self._run_once(request, transcript, progress, revision))
+            changed = asyncio.create_task(updates.get())
+            try:
+                await asyncio.wait((attempt, changed), return_when=asyncio.FIRST_COMPLETED)
+                if changed.done():
+                    request, transcript, revision = changed.result()
+                elif updates.empty():
+                    # Close the revision before cleanup yields to another tool call.
+                    progress(updates_closed=True)
+                    return attempt.result()
+                progress(progress='Stopping the previous Codex run to apply the revision',
+                         update_delivery='interrupting')
+            finally:
+                attempt.cancel()
+                changed.cancel()
+                cleanup = asyncio.gather(attempt, changed, return_exceptions=True)
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
+
+    async def _run_once(self, request, transcript, progress, revision):
         executable = shutil.which('codex')
         if not executable:
             raise ProviderError('codex_unavailable')
@@ -47,14 +80,26 @@ class CodexTaskWorker:
             child_env.pop('OPENAI_API_KEY', None)
             child_env.pop('TINKER_API_KEY', None)
             instructions += ARTIFACT_INSTRUCTIONS
-            process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
+            if revision:
+                instructions += ('\nThis is the current revised request. Check for prior changes and reuse '
+                                 'any existing work that still applies before repeating an action.\n')
+            launch = asyncio.create_task(asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                env=child_env, start_new_session=True, limit=4 * 2**20)
-            progress(progress='Starting the task worker')
+                env=child_env, start_new_session=True, limit=4 * 2**20))
+            try:
+                process = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                # A revision can arrive while the subprocess is still being created.
+                with contextlib.suppress(Exception):
+                    await self._stop(await launch)
+                raise
+
             async def execute():
                 process.stdin.write((instructions + payload).encode())
                 await process.stdin.drain()
                 process.stdin.close()
+                progress(progress='Starting the task worker', applied_revision=revision,
+                         update_delivery='delivered')
                 async for line in process.stdout:
                     try:
                         event = json.loads(line)
@@ -79,12 +124,7 @@ class CodexTaskWorker:
             try:
                 await asyncio.wait_for(execute(), self.timeout)
             except (Exception, asyncio.CancelledError):
-                if process.returncode is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    await process.wait()
+                await self._stop(process)
                 raise
             if process.returncode or not output.is_file():
                 raise ProviderError('codex_failed')
@@ -92,6 +132,12 @@ class CodexTaskWorker:
             if not result:
                 raise ProviderError('codex_empty_result')
             return result
+
+    @staticmethod
+    async def _stop(process):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.communicate()
 
 
 def configured_task_worker():
