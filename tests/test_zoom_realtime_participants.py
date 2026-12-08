@@ -85,7 +85,7 @@ class RealtimeParticipantSessionTests(unittest.IsolatedAsyncioTestCase):
                                              'DEEPGRAM_API_KEY':'fake', 'TINKER_API_KEY':'fake', 'SPARKIE_STT':'deepgram',
                                              'SPARKIE_VOICE_PROVIDER': voice_provider, 'ZOOM_PLATFORM':'macos',
                                              'SPARKIE_TURN_DETECTION': 'semantic_vad' if voice_provider == 'tinker' else turn_detection,
-                                             'SPARKIE_WEB_PORT': '5178',
+                                             'SPARKIE_WEB_PORT': '5178', 'SPARKIE_FAST_MODEL': 'off',
                                              'SPARKIE_ZOOM_AUTO_WORKSPACE': '1' if auto_workspace else '0',
                                              'SPARKIE_WORKSPACE_SERVER': workspace_server or '127.0.0.1:1'}), \
                      patch('sparkie.zoom_audio.ZoomMacAudioMeeting', Meeting), \

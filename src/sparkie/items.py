@@ -18,6 +18,13 @@ OWNERS = ('nobody', 'person', 'sparkie')
 STATUSES = ('open', 'in_progress', 'done', 'dropped')
 CLOSED = ('done', 'dropped')
 RESPONSES = ('accepted', 'declined', 'none')
+# Optional fields the junior initiative reads; other levels ignore them. An item is a need (work the room
+# needs done) or a claim (a statement of fact someone made that may be wrong). A need may say whether it
+# blocks the meeting and which kind of task it is; a person's claim on a need says whether they do it now
+# or later.
+ITEM_KINDS = ('need', 'claim')
+TASK_TYPES = ('lookup', 'read_files', 'compute', 'run_script', 'draft', 'other')
+OWNER_WHEN = ('now', 'later')
 MAX_CONTENT = 200
 MAX_NOTE = 500
 MAX_NAME = 80
@@ -52,6 +59,28 @@ def _owner(fields):
     elif name is not None:
         raise ItemError('owner_name_without_person')
     return owner, name
+
+
+def _need_fields(action, kind, owner):
+    """Validate the optional need fields present in an action; returns only those given."""
+    fields = {}
+    if 'blocking' in action:
+        if type(action['blocking']) is not bool:
+            raise ItemError('invalid_blocking')
+        fields['blocking'] = action['blocking']
+    if 'task_type' in action:
+        if action['task_type'] not in TASK_TYPES:
+            raise ItemError('invalid_task_type')
+        fields['task_type'] = action['task_type']
+    if 'owner_when' in action:
+        if action['owner_when'] not in OWNER_WHEN:
+            raise ItemError('invalid_owner_when')
+        if owner != 'person':
+            raise ItemError('owner_when_without_person')
+        fields['owner_when'] = action['owner_when']
+    if fields and kind == 'claim':
+        raise ItemError('need_field_on_claim')  # a claim is checked, not worked on or owned
+    return fields
 
 
 class ItemList:
@@ -115,7 +144,8 @@ class ItemList:
         return {'ok': True, 'id': item_id}
 
     def _open(self, action, lines):
-        allowed = {'action', 'content', 'speaker', 'line', 'origin', 'owner', 'owner_name'}
+        allowed = {'action', 'content', 'speaker', 'line', 'origin', 'owner', 'owner_name',
+                   'kind', 'blocking', 'task_type', 'owner_when'}
         if set(action) - allowed:
             raise ItemError('unexpected_field')
         content = _text(action.get('content'), MAX_CONTENT, 'content')
@@ -125,13 +155,21 @@ class ItemList:
         if origin not in ORIGINS:
             raise ItemError('invalid_origin')
         owner, owner_name = _owner(action)
+        kind = action.get('kind', 'need')
+        if kind not in ITEM_KINDS:
+            raise ItemError('invalid_kind')
+        if kind == 'claim' and (origin != 'noticed' or owner != 'nobody'):
+            raise ItemError('invalid_claim')
+        extra = _need_fields(action, kind, owner)
+        if 'kind' in action:
+            extra['kind'] = kind
         self.counter += 1
         item_id = f'i{self.counter}'
         self.items[item_id] = {
             'id': item_id, 'content': content, 'source': {'speaker': speaker, 'line': line},
             'origin': origin, 'owner': owner, 'owner_name': owner_name, 'status': 'open',
             'task': None, 'said': [], 'notes': [], 'opened_at_line': lines, 'updated_at_line': lines,
-            'updated_at': time.time()}
+            'updated_at': time.time(), **extra}
         self.order.append(item_id)
         return item_id
 
@@ -144,7 +182,8 @@ class ItemList:
         return item
 
     def _update(self, action, lines):
-        allowed = {'action', 'id', 'content', 'owner', 'owner_name', 'status', 'note', 'said', 'response', 'offer'}
+        allowed = {'action', 'id', 'content', 'owner', 'owner_name', 'status', 'note', 'said', 'response', 'offer',
+                   'blocking', 'task_type', 'owner_when', 'response_line'}
         if set(action) - allowed:
             raise ItemError('unexpected_field')
         item = self._existing(action)
@@ -154,6 +193,15 @@ class ItemList:
         if 'owner' in action or 'owner_name' in action:
             changes['owner'], changes['owner_name'] = _owner(
                 {'owner': action.get('owner', item['owner']), 'owner_name': action.get('owner_name')})
+            if item.get('owner_when') is not None:
+                changes['owner_when'] = None  # a new claim says again whether it is now or later
+        changes.update(_need_fields(action, item.get('kind', 'need'), changes.get('owner', item['owner'])))
+        # The line where the answer to an offer was given, so code can check who answered it.
+        response_line = None
+        if 'response_line' in action:
+            if 'response' not in action:
+                raise ItemError('response_line_without_response')
+            response_line = _line(action['response_line'], lines, 'response_line')
         if 'status' in action:
             # Closing goes through close, so the reason for ending an item is always explicit.
             if action['status'] not in ('open', 'in_progress'):
@@ -169,6 +217,8 @@ class ItemList:
                     'response': action.get('response', 'none'), 'offer': action.get('offer', False)}
             if said['response'] not in RESPONSES:
                 raise ItemError('invalid_response')
+            if response_line is not None:
+                said['response_line'] = response_line
         elif 'offer' in action:
             raise ItemError('offer_without_said')
         elif 'response' in action:
@@ -184,6 +234,10 @@ class ItemList:
         elif 'response' in action:
             # A response refers to the most recent thing Sparkie said about this item.
             item['said'][-1]['response'] = action['response']
+            if response_line is not None:
+                item['said'][-1]['response_line'] = response_line
+            else:
+                item['said'][-1].pop('response_line', None)  # an answer without a line is nobody's in particular
         item.update(updated_at_line=lines, updated_at=time.time())
         return item['id']
 

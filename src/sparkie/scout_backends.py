@@ -26,6 +26,7 @@ import shutil
 import signal
 import tempfile
 
+from .fast import configured_fast_model
 from .codex_worker import ALWAYS_OFF, CLEAN_OFF, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, AppServer, RpcError, \
     _failure_code
 from .scout import Scout, ScoutError, MeetingTranscript
@@ -433,8 +434,10 @@ def configured_scout(directory, emit, env=None, tasks=None):
     Work mode also starts background workers through the given task center. Unset or "off"
     returns None, so the live session is unchanged. SPARKIE_SCOUT_DRAIN_SECONDS
     (default 5) bounds how long shutdown waits for the last lines to be read. SPARKIE_SCOUT_INITIATIVE
-    is quiet, limited (default) or full; _PROACTIVE=1 is an older spelling of full. Each setting
-    may also be spelled with the older SPARKIE_DISPATCHER prefix.
+    is quiet, limited (default), full or junior; _PROACTIVE=1 is an older spelling of full. Each setting
+    may also be spelled with the older SPARKIE_DISPATCHER prefix. Work mode runs the fast checks on
+    SPARKIE_FAST_MODEL (see fast.py). SPARKIE_SCOUT_CONTEXT optionally names a file of background the
+    scout reads before the meeting.
     """
     env = os.environ if env is None else env
     mode = _setting(env, '') or 'off'
@@ -447,7 +450,22 @@ def configured_scout(directory, emit, env=None, tasks=None):
         raise ValueError('SPARKIE_SCOUT_DRAIN_SECONDS must be between 0 and 30')
     initiative = (_setting(env, '_INITIATIVE') or '').strip().lower() or (
         'full' if (_setting(env, '_PROACTIVE') or '0') == '1' else 'limited')
+    fast = configured_fast_model(env) if mode == 'work' else None
     scout = Scout(configured_scout_backend(env), ItemList(directory, emit), MeetingTranscript(), emit,
-                            mode=mode, tasks=tasks, initiative=initiative)
+                  mode=mode, tasks=tasks, initiative=initiative, fast=fast,
+                  briefing=read_briefing(_setting(env, '_CONTEXT')))
     scout.drain_seconds = drain
     return scout
+
+
+MAX_BRIEFING = 20_000  # characters of pre-meeting background
+
+
+def read_briefing(path):
+    """The optional pre-meeting background file, or None."""
+    if not path:
+        return None
+    text = Path(path).read_text()
+    if len(text) > MAX_BRIEFING:
+        raise ValueError(f'SPARKIE_SCOUT_CONTEXT is longer than {MAX_BRIEFING} characters')
+    return text.strip() or None

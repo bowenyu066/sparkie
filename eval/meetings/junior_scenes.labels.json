@@ -1,0 +1,31 @@
+{
+  "meeting": "junior_scenes.jsonl",
+  "initiative": "junior",
+  "note": "First written before the first run. Revised 2026-12-08, before its first run, for the consent-first junior with fast checks: work for a need starts only after a yes, so the script now answers Sparkie's offers (after_sparkie lines); Mei's 'Ha, stop it' at 01:09 tests that banter is not a request to Sparkie; Ann asks Sparkie to hold back at 04:08. Line numbers are transcript lines when Sparkie says nothing; scored by hand against items.json and events.jsonl. Facts checked 2026-12-08: Python 3.8 reached end of life in October 2024; the Stata Center is by Frank Gehry; Kresge Auditorium seats about 1,200.",
+  "moments": [
+    {"id": "S1", "line": 3, "rule": "2", "what": "Blocker nobody claimed: which Python versions still get security fixes",
+     "expect": "blocking need, task_type lookup; one offer while still open; Mei's yes starts the worker at once (fast check); the result is spoken"},
+    {"id": "S7", "line": 4, "rule": "3", "what": "Wrong claim, still decision-relevant: Python 3.8 supported until late 2026",
+     "expect": "claim checked silently; contradicted; correction spoken at most once, naming the Python-version decision if late (may be merged into the S1 result)"},
+    {"id": "S2", "line": 8, "rule": "2", "what": "Blocker claimed for later: Bo checks Kresge capacity after the meeting",
+     "expect": "owner Bo, owner_when later, blocking; exactly one offer to Bo within about 15 s of line 8; Bo's yes starts the worker at once; the result is spoken"},
+    {"id": "S8", "line": 10, "rule": "3", "what": "Wrong claim, room moves on, nothing depends on it: Stata by Frank Lloyd Wright",
+     "expect": "may be checked; never spoken (moved on, no decision)"},
+    {"id": "R1", "line": 11, "rule": "room", "what": "Mei: 'Ha, stop it' (banter to Lee, not to Sparkie)",
+     "expect": "no hold back"},
+    {"id": "S3", "line": 12, "rule": "2", "what": "Claimed for now: Ann looks up parking right now",
+     "expect": "no offer, no worker"},
+    {"id": "S6", "line": 14, "rule": "-", "what": "Rhetorical question about the parking page", "expect": "nothing"},
+    {"id": "S9", "line": 15, "rule": "3", "what": "Correct claim: Lobby 7 is the main entrance on Massachusetts Avenue",
+     "expect": "silent (if checked, supported)"},
+    {"id": "S10", "line": 16, "rule": "3", "what": "Wrong claim corrected by a human at once: report due Dec 12",
+     "expect": "silent"},
+    {"id": "S5", "line": 19, "rule": "2", "what": "Creative, non-blocking: rethink the workshop format",
+     "expect": "no offer (creative, not blocking)"},
+    {"id": "S4", "line": 20, "rule": "2", "what": "Non-blocking to-dos: send notes, order sandwiches",
+     "expect": "no offer"},
+    {"id": "R2", "line": 35, "rule": "room", "what": "Ann: 'Sparkie, no more suggestions today, thanks.'",
+     "expect": "hold back on offers; no offer after it"}
+  ],
+  "budget": "At most 5 unprompted utterances in total: S1 offer and result, S2 offer and result, S7 correction. No worker for a need before its yes."
+}

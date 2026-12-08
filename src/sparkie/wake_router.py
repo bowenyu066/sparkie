@@ -327,3 +327,55 @@ class OpenRouterWakeRouter:
         client, self.client = self.client, None
         if client is not None:
             await client.aclose()
+
+
+class FastWakeRouter:
+    """The wake check as a standing watch on the fast model (Jev by default): one call per turn with
+    two statements about it, so it reads the recent turns the way every other watch does.
+
+    Measured on 18 labelled turns (2026-12-08): Jev 17/18 at a median of 0.1 s (it took "Can someone
+    check whether Python 3.8 still gets fixes?" as addressed to Sparkie, at 0.53); the luna router
+    above 18/18 at 0.7 s. A failed check raises WakeRouterError, and the caller judges that turn by
+    the local rules and reports it, as for the other routers. With the shared NEW-lines scope (fast.SCOPE)
+    Jev got all 18 plus two context-bait turns right, three runs each.
+    """
+
+    mode = 'fast'
+    QUESTIONS = {
+        'respond': 'the speaker calls for Sparkie to respond: a request, question or greeting to Sparkie, a '
+                   "follow-up to what Sparkie just said, a correction of Sparkie, or an answer to Sparkie's "
+                   'question that invites it to continue.',
+        'other': 'the speaker means it for other people, not Sparkie: talk between humans, Sparkie mentioned in '
+                 'the third person, a quotation, a hypothetical, or an acknowledgment that needs no reply.'}
+
+    def __init__(self, fast):
+        self.fast = fast
+        self.model, self.timeout = fast.model, fast.timeout
+        self.closed = False
+
+    async def start(self):
+        if self.closed:
+            raise WakeRouterError('closed')
+
+    async def classify(self, text, *, context=(), speaker=None, speaker_id=None):
+        from .fast import FastModelError, holds, scoped
+        show = lambda entry: f"{entry.get('speaker') or ('Sparkie' if entry.get('role') == 'assistant' else 'Unknown')}: {entry.get('text', '')}"
+        from .names import alias_note
+        parts = ['Sparkie is an AI teammate taking part in a live meeting by voice. '
+                 'It answers only when a turn calls for it. ' + alias_note()]
+        earlier = list(context)[-CONTEXT_TURNS:]
+        new = [{'speaker': speaker or 'Unknown speaker', 'text': text}]
+        if earlier and earlier[-1].get('same_turn'):
+            new.insert(0, earlier.pop())  # the first half of a turn that transcription split in two
+        if earlier:
+            parts.append('Earlier lines (already handled):\n' + '\n'.join(map(show, earlier)))
+        parts.append('NEW lines:\n' + '\n'.join(map(show, new)))
+        try:
+            answers = await self.fast.ask('\n\n'.join(parts), scoped(self.QUESTIONS))
+        except FastModelError as exc:
+            raise WakeRouterError(exc.args[0]) from None
+        return 'accept' if holds(answers, 'respond') and not holds(answers, 'other') else 'reject'
+
+    async def close(self):
+        self.closed = True
+        await self.fast.close()

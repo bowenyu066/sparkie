@@ -231,6 +231,24 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('assistant_transcript', self.events)
         self.assertEqual(outcomes, [('not_delivered', 'item_owned_by_person')])
 
+    async def test_scout_speech_that_must_wait_at_its_first_audio_goes_back_in_the_queue(self):
+        import base64
+        self.agent.hold_preambles = True
+        verdicts = [None]
+        request, outcomes = self.speech_request(verdicts)
+        self.agent.queue_speech(request)
+        await self.agent._scout_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'dispatch'}})
+        item = {'response_id': 'dispatch', 'item_id': 'held-result'}
+        await self.agent.handle({'type': 'response.output_audio.delta', **item,
+                                 'delta': base64.b64encode(b'\x01\x00' * 2400).decode()})
+        verdicts[0] = 'wait'  # a new line the checks have not judged yet
+        await self.agent.handle({'type': 'response.output_audio_transcript.done', **item,
+                                 'transcript': 'Hall B seats 300 and is free on Friday.'})
+        self.assertNotIn('held-result', self.audio.outputs)
+        self.assertEqual(outcomes, [], 'not settled: the plan may still go ahead')
+        self.assertEqual(self.agent.speech_requests, [request])
+
     async def test_scout_speech_that_fails_its_check_is_dropped_unspoken(self):
         request, outcomes = self.speech_request(['item_owned_by_person'])
         self.agent.queue_speech(request)

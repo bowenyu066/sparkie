@@ -582,6 +582,21 @@ class PreambleHoldTests(unittest.IsolatedAsyncioTestCase):
         await self.delta('r1', 'b')
         self.assertEqual(self.audio.outputs['b'].generated, 19200)
 
+    async def test_the_answer_waits_behind_an_opener_only_briefly(self):
+        # The opener's words can lag its audio by seconds; the answer that is ready must not wait that long.
+        with patch('sparkie.realtime.BEHIND_WAIT_SECONDS', 0.05):
+            await self.reply()
+            await self.words('r1', 'a', 'Okay, let me quickly add those up')
+            await self.delta('r1', 'a')
+            await self.finish('r1', 'a')
+            await self.delta('r1', 'b')
+            self.assertEqual(self.audio.outputs, {})
+            await asyncio.sleep(0.2)
+        self.assertNotIn('a', self.audio.outputs, 'still only narrating when the answer began: dropped')
+        self.assertIn('b', self.audio.outputs)
+        self.assertEqual([v['text'] for k, v in self.events if k == 'realtime_preamble_dropped'],
+                         ['Okay, let me quickly add those up'])
+
     async def test_an_interruption_discards_an_opener_and_what_waits_behind_it(self):
         await self.reply()
         await self.words('r1', 'a', '让我想想')

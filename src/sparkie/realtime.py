@@ -14,6 +14,8 @@ from .names import alias_note
 from .wake_router import CONTEXT_TURNS, WakeRouterError
 
 WAKE_FAILURE_WARNING = 3  # consecutive failed wake checks before a louder warning
+SAME_TURN_MS = 6000  # a line this soon after the same speaker's previous one may be the rest of it
+STALE_AFTER_LINES = 2  # later lines not for Sparkie after which a reply still waiting for the floor is dropped
 
 
 def safe_error_code(code):
@@ -207,6 +209,9 @@ PREAMBLE_WAIT_SECONDS = 1.2  # no verdict yet: play anyway
 # A narrating opener is held until the reply goes on (dropped) or ends (played): the model often thinks for
 # seconds after one, and playing it late would only add a filler after the silence. Bounded for safety.
 PREAMBLE_SUSPECT_SECONDS = 15.0
+# The model speaks a narrating opener as its own item, then the answer. Once the answer's audio is here, a still
+# narrating opener whose final words lag (often by 2-4 s) is dropped after this, so the answer is not late.
+BEHIND_WAIT_SECONDS = 0.5
 PREAMBLE_MAX_BYTES = 960_000  # 20 s of 24 kHz PCM16, a memory bound only
 
 
@@ -487,6 +492,11 @@ class RealtimeAgent:
         self.response_id = None
         self.response_pending = False
         self.user_speaking = False
+        self.speech_starts = 0         # human speech onsets so far, to tell what a reply could have heard
+        self.last_human_line = None    # (speaker_id, spoken_at, sequence) of the latest final human line
+        self.answered_starts = {}      # sequence of an answered turn -> speech_starts when its reply was asked for
+        self.answered_context = {}     # sequence of an answered turn -> transcript lines in context at that moment
+        self.fragment_of = {}          # sequence of a merged or covered piece of a split request -> its first piece
         self.participant_input = bool(getattr(audio, 'participant_transcription', False))
         self.participant_speakers = set()
         self.speaking_item = None
@@ -694,6 +704,7 @@ class RealtimeAgent:
                     return
                 self.participant_speakers.add(stream_id)
                 self.user_speaking = True
+                self.speech_starts += 1
                 # A manual unmute arms the final turn, not the VAD start.
                 manual_next = self.output_policy.manual_next if self.output_policy is not None else False
                 self.emit('zoom_human_speech_started', speaker_id=event.speaker_id,
@@ -766,6 +777,15 @@ class RealtimeAgent:
             return
         # Snapshot before appending current; rejected discussion is context too.
         context = [dict(entry) for entry in self.wake_context]
+        # Transcription often splits one utterance ("Sparkie..." / "what time is the handoff?"): the line just
+        # before, from the same speaker moments earlier, is judged with this one, and a reply to it covers this.
+        last, continues = self.last_human_line, None
+        if (last is not None and last[0] == speaker_id and float('inf') not in (last[1], sequence[0]) and
+                sequence[0] - last[1] <= SAME_TURN_MS):
+            continues = last[2]
+        if context and context[-1]['role'] == 'human':
+            context[-1]['same_turn'] = continues is not None
+        self.last_human_line = (speaker_id, sequence[0], sequence)
         if self.wake_router is not None:
             self.wake_context.append({'role': 'human', 'text': text,
                                       'speaker': speaker, 'speaker_id': speaker_id})
@@ -789,7 +809,7 @@ class RealtimeAgent:
                 version = self.wake_version
                 task = asyncio.create_task(self._classify_zoom_turn(
                     text, context_entered, version, context, speaker, speaker_id, (decision, selected),
-                    event_id=event_id, sequence=sequence, context_line=context_line))
+                    event_id=event_id, sequence=sequence, context_line=context_line, continues=continues))
                 self.wake_pending.add(task)
                 self.wake_order[task] = sequence
                 task.add_done_callback(lambda done: self.wake_order.pop(done, None))
@@ -798,10 +818,12 @@ class RealtimeAgent:
                 self.emit('zoom_wake_routing', model=self.wake_router.model, context_entries=len(context))
                 return
         await self._apply_zoom_decision(decision, selected, context_entered=context_entered, speaker=speaker_label(speaker, speaker_id),
-                                        event_id=event_id, sequence=sequence, context_line=context_line)
+                                        event_id=event_id, sequence=sequence, context_line=context_line,
+                                        continues=continues)
 
     async def _classify_zoom_turn(self, text, context_entered, version, context, speaker, speaker_id,
-                                  local=('ignore', None), *, event_id=None, sequence=(0, 0), context_line=None):
+                                  local=('ignore', None), *, event_id=None, sequence=(0, 0), context_line=None,
+                                  continues=None):
         started = time.monotonic()
         try:
             reason = 'semantic_router'
@@ -838,7 +860,8 @@ class RealtimeAgent:
                 self.emit('zoom_wake_decision', decision=result, reason=reason,
                           model=self.wake_router.model, latency_ms=round((time.monotonic() - started) * 1000))
                 await self._apply_zoom_decision(result, selected, context_entered=context_entered, speaker=speaker_label(speaker, speaker_id),
-                                                event_id=event_id, sequence=sequence, context_line=context_line)
+                                                event_id=event_id, sequence=sequence, context_line=context_line,
+                                                continues=continues)
                 if result != 'wake':
                     await self._answer_addressed()  # a later turn may have been waiting for this check
         except asyncio.CancelledError:
@@ -851,9 +874,17 @@ class RealtimeAgent:
             self.wake_pending.discard(asyncio.current_task())
 
     async def _apply_zoom_decision(self, decision, text, *, context_entered=False, speaker=None, event_id=None,
-                                   sequence=(0, 0), context_line=None):
+                                   sequence=(0, 0), context_line=None, continues=None):
         if decision == 'ignore':
             self.emit('zoom_response_not_requested', reason='wake_rejected')
+            # A reply still waiting for the floor goes stale once others have spoken past it twice:
+            # answering then would land in a conversation that has moved on.
+            for turn in self.addressed:
+                turn['passed'] = turn.get('passed', 0) + (turn['sequence'] < sequence)
+            stale = [turn for turn in self.addressed if turn['passed'] >= STALE_AFTER_LINES]
+            if stale:
+                self.addressed = [turn for turn in self.addressed if turn not in stale]
+                self.emit('zoom_addressed_turns_dropped', queued=len(stale), answering=False, reason='stale')
             return
         if decision == 'mute':
             await self._interrupt(pause_notifications=True, reason='explicit_cancel', invalidate_pending_wake=True)
@@ -870,6 +901,26 @@ class RealtimeAgent:
         if sequence[0] < self.mute_cutoff:
             self.emit('zoom_addressed_turns_dropped', queued=1, answering=False, reason='spoken_before_a_stop')
             return
+        if continues is not None:  # the rest of a request whose first half was accepted
+            continues = self.fragment_of.get(continues, continues)  # a third piece joins the same request
+            first = next((turn for turn in self.addressed if turn['sequence'] == continues), None)
+            if first is not None:  # still waiting for the floor: one request, one reply
+                first['text'] += ' ' + text
+                self.fragment_of[sequence] = continues
+                self.emit('zoom_addressed_turn_merged', queued=len(self.addressed))
+                return
+            if context_line is not None:
+                # The voice reads transcript lines, not audio: the reply covers this half only if the line
+                # was already in its context when the reply was asked for.
+                covered = continues in self.answered_context and context_line <= self.answered_context[continues]
+            else:
+                # Nobody started speaking after its reply was asked for, so this was said before: the realtime
+                # model heard all of it, and the reply covers it.
+                covered = continues in self.answered_starts and self.answered_starts[continues] == self.speech_starts
+            if covered:
+                self.fragment_of[sequence] = continues
+                self.emit('zoom_addressed_turns_dropped', queued=1, answering=False, reason='covered_by_reply')
+                return
         # event_id is the transcript line's id, so a hand-off can name the exact line it answers.
         self.addressed.append({'speaker': speaker, 'text': text, 'event_id': event_id, 'sequence': sequence,
                                'attempts': 0, 'context_line': context_line if context_entered else None})
@@ -896,6 +947,9 @@ class RealtimeAgent:
         if not turns:
             return
         self.addressed = self.addressed[len(turns):]
+        for turn in turns:
+            self.answered_starts[turn['sequence']] = self.speech_starts
+            self.answered_context[turn['sequence']] = self.context_lines
         self.output_policy.open('addressed_turn')
         if time.monotonic() < self.candidate_until:
             self.hold_for_candidate()  # someone just started making sound: generate now, play once it passes
@@ -1362,6 +1416,7 @@ class RealtimeAgent:
                 return
             self.active_audio_turn = item_id
             self.user_speaking = True
+            self.speech_starts += 1
             if self.output_policy is None:
                 await self._interrupt(cancel=False)  # Server VAD already cancels generation.
             self.emit('user_speech_started')
@@ -1708,7 +1763,14 @@ class RealtimeAgent:
         return hold
 
     async def _hold_timer(self, item_id, hold):
-        await asyncio.sleep(PREAMBLE_WAIT_SECONDS)
+        if hold['state'] == 'behind':
+            await asyncio.sleep(BEHIND_WAIT_SECONDS)
+            opener = self.held.get(hold['after'])
+            if self.held.get(item_id) is hold and opener is not None and opener['state'] == 'suspect':
+                await self._drop_hold(hold['after'], preamble=True)  # releases this one behind it
+                return
+        else:
+            await asyncio.sleep(PREAMBLE_WAIT_SECONDS)
         while self.held.get(item_id) is hold:
             limit = (PREAMBLE_SUSPECT_SECONDS if hold['state'] in ('suspect', 'behind') or hold['followed']
                      else PREAMBLE_WAIT_SECONDS)
@@ -1877,27 +1939,35 @@ class RealtimeAgent:
         if verdict is None:
             return True
         self.answering = None
-        request.done('not_delivered', 'context_changed_before_audio' if verdict == 'wait' else verdict)
+        if verdict == 'wait':
+            # A line arrived that the checks have not judged yet: hold this request back and ask again,
+            # rather than lose a plan the check may still clear (fast checks take about 0.1 s).
+            self.speech_requests.insert(0, request)
+            self.emit('scout_speech_requeued', request_id=request.request_id, item_id=request.item_id)
+        else:
+            request.done('not_delivered', verdict)
         await self._interrupt(reason='scout_speech_invalidated')
         self.awaiting_turn = self.user_speaking or self.external_turn is not None
         return False
 
     async def _scout_speech(self):
-        """One step for the oldest scout request: drop it, keep waiting, or speak it now.
-        Results of direct requests go first, and a pending wake decision blocks both (notification_ready)."""
-        if not self.speech_requests:
+        """One step for the scout's requests: drop those that no longer hold, and speak the oldest that
+        is ready now; a plan held for its cue never blocks the ones behind it. Results of direct
+        requests go first, and a pending wake decision blocks both (notification_ready)."""
+        request = None
+        for candidate in list(self.speech_requests):
+            verdict = candidate.check()
+            if verdict == 'wait':
+                continue
+            if verdict:
+                self.speech_requests.remove(candidate)
+                candidate.done('not_delivered', verdict)
+                continue
+            request = candidate
+            break
+        if request is None or not self.notification_ready() or self.pending_announcements():
             return
-        request = self.speech_requests[0]
-        verdict = request.check()
-        if verdict == 'wait':
-            return
-        if verdict:
-            self.speech_requests.pop(0)
-            request.done('not_delivered', verdict)
-            return
-        if not self.notification_ready() or self.pending_announcements():
-            return
-        self.speech_requests.pop(0)
+        self.speech_requests.remove(request)
         try:
             if self.output_policy is not None:
                 self.output_policy.open('scout_speech')

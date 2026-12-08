@@ -88,7 +88,7 @@ Edit the local, Git-ignored `.env`:
 
 The meeting number is entered in the launcher, not in `.env`. Choose the foreground provider in `.env` or set
 `SPARKIE_VOICE_PROVIDER` for a single launch; for a Tinker setup with just Tinker and Deepgram credentials, set
-`SPARKIE_WAKE_ROUTER=rules`. See [manual setup](docs/manual-setup.md) and [Zoom authorization](docs/zoom-setup.md).
+`SPARKIE_FAST_MODEL=off`, which also turns the wake check to local `rules`. See [manual setup](docs/manual-setup.md) and [Zoom authorization](docs/zoom-setup.md).
 
 ### 3. Build and join
 
@@ -157,9 +157,10 @@ readiness.
 | `SPARKIE_WORKSPACE_SERVER` | `127.0.0.1:8790` | Workspace backend address |
 | `SPARKIE_WEB_PORT` | `5178` | Workspace frontend port |
 | `SPARKIE_TASK_BACKEND` | `codex` | Select `codex`, `claude` or `devin` for background work |
-| `SPARKIE_WAKE_ROUTER` | `openrouter` in the template | Select `openrouter`, `devin` or local `rules` |
+| `SPARKIE_WAKE_ROUTER` | `fast` | `fast` asks `SPARKIE_FAST_MODEL`; also `openrouter` (Luna), `devin` or local `rules` |
+| `SPARKIE_FAST_MODEL` | `jev` | Fast yes/no checks for the wake check and the scout's watches: `jev`, `luna` or `off` |
 | `SPARKIE_SCOUT` | `off` | `work` runs the scout that keeps the item list and steers workers; `shadow` only keeps the list |
-| `SPARKIE_SCOUT_INITIATIVE` | `limited` | How much the scout does unasked: `quiet`, `limited` or `full` |
+| `SPARKIE_SCOUT_INITIATIVE` | `limited` | How much the scout does unasked: `quiet`, `limited`, `full` or `junior` |
 | `SPARKIE_ZOOM_BOARD` | `camera` | Show the board as Sparkie's video, as a screen `share`, or `off` |
 | `ZOOM_OAUTH_REDIRECT_URI` | `http://localhost:5178/api/zoom/callback` | The launcher's Zoom sign-in return address; Zoom refuses the default (see above) |
 
