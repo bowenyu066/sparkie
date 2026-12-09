@@ -149,11 +149,20 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         async def call(arguments, call_id):
             await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
                                      'call_id': call_id, 'name': 'delegate_task', 'arguments': arguments})
-        self.agent.offer_accepted('i1')
+        self.agent.offer_accepted('i1', 'Find the turn-gap study')
         await call('{"request": "find the turn-gap study"}', 'c1')
         self.assertEqual(self.tasks.count, 0)
         self.assertIn('already_started', json.dumps(self.sent))
+        self.assertIn('Find the turn-gap study', json.dumps(self.sent))  # so a different request can be sent again
         await call('{"request": "something else"}', 'c2')  # only once
+        self.assertEqual(self.tasks.count, 1)
+
+    async def test_a_hand_off_well_after_the_yes_is_a_new_request(self):
+        self.agent.offer_accepted('i1', 'Find the turn-gap study')
+        title, since = self.agent.accepted_offer
+        self.agent.accepted_offer = (title, since - 7)
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
+                                 'call_id': 'c1', 'name': 'delegate_task', 'arguments': '{"request": "check X"}'})
         self.assertEqual(self.tasks.count, 1)
 
     async def test_scout_speech_the_voice_chose_not_to_say_is_not_delivered(self):
