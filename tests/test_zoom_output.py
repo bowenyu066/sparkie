@@ -386,6 +386,78 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
         await self.agent._request_response(unprompted='planner')
         self.assertFalse(any('Delivery context' in json.dumps(m) for m in self.sent))
         self.assertEqual(job['announcement']['state'], 'pending')
+        self.assertEqual(self.state_notes(), [], 'planner speech says only what it was asked to')
+
+    def state_notes(self):
+        return [m['item']['content'][0]['text'] for m in self.sent
+                if m['type'] == 'conversation.item.create' and m['item'].get('role') == 'system'
+                and m['item']['content'][0]['text'].startswith('Background state')]
+
+    async def test_a_reply_to_people_reads_the_latest_results_without_reporting_them(self):
+        job = self.completed_job()
+        await self.transcript('Hey Sparkie, what did you find?', 'turn')
+        self.assertTrue(self.agent.response_pending)
+        [note] = self.state_notes()
+        state = json.loads(note[note.index('{'):])
+        self.assertEqual(state['unreported_results'][0]['result'], 'Verified result')
+        self.assertFalse(any('Delivery context' in json.dumps(m) for m in self.sent))
+        self.assertEqual(job['announcement']['state'], 'pending', 'state to answer from, not a delivered report')
+        # The note comes before the reply is requested.
+        notes = [i for i, m in enumerate(self.sent) if m['type'] == 'conversation.item.create'
+                 and 'Background state' in json.dumps(m)]
+        self.assertLess(notes[0], max(i for i, m in enumerate(self.sent) if m['type'] == 'response.create'))
+        self.assertEqual(self.events[-1][0], 'zoom_response_requested')
+        self.assertIn(('background_state_supplied', {'unreported_results': 1, 'finished_planner_work': 0,
+                                                     'queued_remarks': 0}), self.events)
+
+    async def test_the_same_state_is_attached_once_and_again_when_it_changes(self):
+        self.completed_job()
+        await self.agent.supply_background_state()
+        await self.agent.supply_background_state()
+        self.assertEqual(len(self.state_notes()), 1)
+        self.center.jobs['eligible']['result'] = 'Revised result'
+        await self.agent.supply_background_state()
+        self.assertEqual(len(self.state_notes()), 2)
+        self.assertIn('Revised result', self.state_notes()[-1])
+        self.center.jobs['eligible']['announcement']['state'] = 'confirmed'
+        await self.agent.supply_background_state()
+        await self.agent.supply_background_state()
+        self.assertEqual(self.state_notes()[2:], ['Background state, read just now: nothing is waiting. '
+                                                  'It replaces any earlier background state.'])
+
+    async def test_state_lists_queued_remarks_and_the_scouts_finished_work_within_bounds(self):
+        self.center.jobs['s1'] = {'task_id': 's1', 'status': 'completed', 'announce': False, 'finished_at': 2,
+                                  'artifact_title': 'Kresge capacity',
+                                  'result': '**Kresge** seats about 1,200.\n\nSources: venue page'}
+        self.center.jobs['s0'] = {'task_id': 's0', 'status': 'running', 'announce': False}
+        for n in range(5):
+            self.center.jobs[f'old{n}'] = {'task_id': f'old{n}', 'status': 'completed', 'announce': False,
+                                           'finished_at': 1, 'result': f'Older finding {n}.'}
+        self.agent.speech_requests = [
+            SimpleNamespace(kind='offer', message='I can check the parking rules now.', cue=None, cued=False,
+                            dropped=None),
+            SimpleNamespace(kind='result', message='Python 3.8 is end of life.', cue='the room returns to the VMs',
+                            cued=False, dropped=None),
+            SimpleNamespace(kind='info', message='Dropped already.', cue=None, cued=False, dropped='settled')]
+        state = self.agent.background_state()
+        self.assertNotIn('unreported_results', state)
+        self.assertEqual(len(state['finished_planner_work']), 3)
+        self.assertEqual(state['finished_planner_work'][0],
+                         {'task_id': 's1', 'title': 'Kresge capacity', 'summary': 'Kresge seats about 1,200.'})
+        self.assertEqual(state['queued_remarks'], [
+            {'kind': 'offer', 'message': 'I can check the parking rules now.'},
+            {'kind': 'result', 'message': 'Python 3.8 is end of life.', 'waiting_for': 'the room returns to the VMs'}])
+        job = self.completed_job()
+        job['result'] = 'x' * 5000
+        result = self.agent.background_state()['unreported_results'][0]['result']
+        self.assertTrue(len(result) < 1600 and result.endswith('[truncated; task_status has the rest]'))
+
+    async def test_a_results_report_carries_its_own_context_not_the_state_note(self):
+        self.completed_job()
+        self.policy.open('eligible_task_notification')
+        await self.agent._request_response(unprompted='results')
+        self.assertTrue(any('Delivery context' in json.dumps(m) for m in self.sent))
+        self.assertEqual(self.state_notes(), [])
 
     async def test_cancelling_a_finished_task_says_so_and_drops_its_announcement(self):
         job = self.completed_job()
