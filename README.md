@@ -4,9 +4,9 @@
 <h1 align="center">Sparkie</h1>
 <p align="center"><strong>A voice agent that takes part in Zoom meetings like a colleague.</strong></p>
 <p align="center">
-  <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
-  <a href="#results">Results</a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a>,
+  <a href="#results">Results</a>,
+  <a href="#quick-start">Quick start</a>,
   <a href="docs/running.md">Docs</a>
 </p>
 
@@ -15,9 +15,9 @@ turns to it, even without saying its name, and takes on research, writing and co
 meeting goes on. When it notices a need nobody has taken on, it can offer to help, and when a result comes back, it
 waits for a natural pause before saying it.
 
-Sparkie is built around an existing voice model, GPT-Realtime-2.1, without retraining it. It began as our final
-project for MIT 6.S978 (Fall 2026), which asked how close careful engineering around a voice model can come to a good
-human assistant in a meeting.
+Sparkie is built around an existing voice model, GPT-Realtime-2.1, without retraining it. It started at HackMIT
+2026 and grew into our final project for MIT 6.S978 (Fall 2026), which asked how close careful engineering around a
+voice model can come to a good human assistant in a meeting.
 
 ![The meeting board during a replayed outage review: what Sparkie last said, the work it is doing, and the needs others have taken on](docs/assets/board.png)
 
