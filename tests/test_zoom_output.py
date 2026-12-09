@@ -452,6 +452,58 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
         result = self.agent.background_state()['unreported_results'][0]['result']
         self.assertTrue(len(result) < 1600 and result.endswith('[truncated; task_status has the rest]'))
 
+    async def reply_from_state(self, words, p=None, status='completed'):
+        """Someone asks; Sparkie replies with words while an unreported result is in its state note. The fast
+        check (if any) says p that the reply gave the result."""
+        asked = []
+        class Fast:
+            async def ask(self, state, questions):
+                asked.append((state, questions))
+                if p is None:
+                    raise RuntimeError('fast model down')
+                return {key: p for key in questions}
+        self.agent.fast = Fast()
+        job = self.completed_job()
+        await self.transcript('Hey Sparkie, what did you find?', 'turn')
+        await self.created('r1')
+        await self.delta('r1', 'a1')
+        await self.agent.handle({'type': 'response.output_audio_transcript.done', 'response_id': 'r1',
+                                 'item_id': 'a1', 'transcript': words})
+        await self.finish('r1', 'a1')
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r1', 'status': status}})
+        await asyncio.gather(*self.agent.report_checks)
+        return job, asked
+
+    async def test_a_result_given_in_a_reply_is_not_reported_again(self):
+        job, [(state, questions)] = await self.reply_from_state('I found it: Verified result.', p=0.9)
+        self.assertIn('I found it: Verified result.', state)
+        self.assertIn('Verified result', state)
+        self.assertEqual(job['announcement']['state'], 'offered', 'given in the reply, so not pending a report')
+        self.assertEqual(self.agent.pending_announcements(), [])
+        self.assertIn(('background_result_given_in_reply', {'task_ids': ['eligible'], 'response_id': 'r1'}),
+                      self.events)
+
+    async def test_a_reply_that_does_not_give_the_result_leaves_its_report_due(self):
+        job, asked = await self.reply_from_state('Still on the agenda: the budget first.', p=0.1)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(job['announcement']['state'], 'pending')
+
+    async def test_a_reply_cut_off_by_the_provider_is_not_checked(self):
+        job, asked = await self.reply_from_state('I found it: Verif', p=0.9, status='cancelled')
+        self.assertEqual(asked, [])
+        self.assertEqual(job['announcement']['state'], 'pending')
+
+    async def test_a_failed_check_leaves_the_report_due(self):
+        job, asked = await self.reply_from_state('I found it: Verified result.', p=None)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(job['announcement']['state'], 'pending', 'unsure: better said twice than never')
+
+    async def test_an_interruption_after_the_check_brings_the_report_back(self):
+        job, _ = await self.reply_from_state('I found it: Verified result.', p=0.9)
+        self.assertEqual(job['announcement']['state'], 'offered')
+        await self.agent._interrupt()
+        self.assertEqual(job['announcement']['state'], 'pending', 'cut off before the room heard it')
+
     async def test_a_results_report_carries_its_own_context_not_the_state_note(self):
         self.completed_job()
         self.policy.open('eligible_task_notification')
