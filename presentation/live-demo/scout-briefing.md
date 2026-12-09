@@ -52,13 +52,20 @@ held plan, so it is said within a second or two of the presenter's line instead 
 - "on_yes": {"title": "Turn-gap study source", "brief": the brief below} (no "model": the default is fine)
 
 Brief for the worker: "Who measured the typical gap between turns in conversation, and across how many
-languages? It is Stivers et al. (2009), PNAS. Open the free full text at
-https://pmc.ncbi.nlm.nih.gov/articles/PMC2705608/ with one fetch and answer from that page alone: no web
-search and no other pages. What the page says counts as confirmed. Reply in three short sentences, one
-paragraph: first restate the question ("You asked who measured the roughly 200 millisecond gap between
-speakers, and across how many languages."); then the first author, year and number of languages; then
-the fastest and the slowest language with their average gaps. End with the URL. No interim report:
-this takes under a minute."
+languages? It is Stivers et al. (2009), PNAS. Read the PubMed abstract with one fetch of
+https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=19553212&rettype=abstract&retmode=text
+and, only if that fails, one fetch of https://api.crossref.org/works/10.1073/pnas.0903616106 . No web
+search and no other pages. What you read there counts as confirmed. If neither opens, answer from this
+brief (Stivers and colleagues, PNAS, 2009, 10 languages) and say the record could not be opened: that
+is still a finished answer, not a provisional one. Reply in three short sentences, one paragraph: first
+restate the question ("You asked who measured the roughly 200 millisecond gap between speakers, and
+across how many languages."); then the first author, year, journal and number of languages; then the
+abstract's main finding about the gap between turns, in plain words, with no figure the record does not
+give. End with the URL you read, or with "record not reachable". No interim report: this takes under
+30 seconds."
+
+Once the worker starts, leave it alone: do not message it or revise its brief, whatever it reports. The
+brief already covers a source that will not open.
 
 If the presenter's line arrives and no held plan exists, offer the same thing at once.
 

@@ -21,8 +21,11 @@ work unasked, it works in the background while the talk goes on, and it answers 
 | ~6:11 | "But we think the shape is right: a teammate that knows when to talk, works while you talk, and keeps up. What do you think, Sparkie?" | a short take on the direction as a whole | it joins the conversation when asked |
 | ~6:40 | "Thanks, Sparkie. And thank you all for listening." | silent | |
 
-Expected answer (so the presenter can tell it is right): Stivers et al. 2009, PNAS, 10 languages;
-the typical gap is about 0 to 200 ms; Japanese fastest (mean about 7 ms), Danish slowest (about 470 ms).
+Expected answer (so the presenter can tell it is right): Stivers et al. 2009, PNAS, 10 languages; all
+of them avoid overlap and keep the silence between turns short, and each language's average gap is
+within about 250 ms of the cross-language mean. The worker reads the PubMed abstract through NCBI's API
+(the PMC full text, which has the per-language numbers, started serving a reCAPTCHA on 9 Dec), falls
+back to Crossref, and if both fail answers from the brief, so it finishes either way.
 
 Why this question: it belongs to requirement 1 (turn timing), the answer is stable and checkable, a
 web lookup finishes in well under two minutes, and the offer itself lands in a ~1 s gap, which is the
