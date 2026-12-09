@@ -5,12 +5,22 @@ participant's audio as a separate stream, plays Sparkie's voice through a virtua
 Sparkie's video or as a screen share. A Linux Docker build from an earlier version is described in
 [zoom-linux.md](zoom-linux.md); it has not been used since September 2026.
 
+> [!NOTE]
+> Zoom's own documentation says the Meeting SDK is "designed for human use cases" and does not support bots or AI
+> notetakers, and points those to its Realtime Media Streams (RTMS). Sparkie is a research prototype that we used in
+> meetings we hosted ourselves. Read Zoom's terms before using it in other meetings, and tell participants that an AI
+> is listening.
+
 ## 1. Create a Meeting SDK app
 
-1. In the Zoom App Marketplace, create a **User-managed General App** and enable **Features → Embed → Meeting SDK**.
-2. Put its Meeting SDK Client ID and Secret in `.env` as `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET`. These are not
-   Server-to-Server OAuth credentials. An administrator may need to enable Zoom for developers and the SDK
-   permissions on your account.
+1. Sign in to the [Zoom App Marketplace](https://marketplace.zoom.us/) with the account that will host your test
+   meetings. You need to be the account's owner or admin, or have the Zoom for developers role; on a personal
+   account you are the owner. A school or company account may need an administrator to grant this.
+2. Under **Develop → Build App**, create a **General App**, and choose **User-managed** if asked.
+3. Under **Features → Embed**, turn on **Meeting SDK**.
+4. Copy the Client ID and Client Secret from **Basic Information** into `.env` as `ZOOM_CLIENT_ID` and
+   `ZOOM_CLIENT_SECRET`. These are the app's own credentials, not Server-to-Server OAuth credentials. Sparkie signs
+   its join token with them on your machine.
 
 References: [SDK credentials](https://developers.zoom.us/docs/meeting-sdk/get-credentials/),
 [SDK authentication](https://developers.zoom.us/docs/meeting-sdk/auth/),
@@ -18,10 +28,16 @@ References: [SDK credentials](https://developers.zoom.us/docs/meeting-sdk/get-cr
 
 ## 2. Build the native helper
 
-You need an Apple Silicon Mac with Xcode and the Zoom Meeting SDK for macOS. The tested baseline is SDK
-**7.1.5.84750** with **Xcode 26.2**. Download the SDK, extract it, and set `ZOOM_MACOS_SDK_PATH` to the folder that
-contains `ZoomSDK/ZoomSDK.framework`. Then build once, and again whenever the SDK or `native/zoom-macos/main.m`
-changes:
+You need an Apple Silicon Mac with Xcode, opened once and with its license accepted
+(`sudo xcodebuild -license accept`). The tested baseline is SDK **7.1.5.84750** with **Xcode 26.2**.
+
+Download the SDK from the app's **Features → Embed → Meeting SDK** section: choose **macOS**, then **Download**. If
+7.1.5 is no longer offered, take the oldest version listed and expect to rebuild after Zoom's next minimum-version
+change. Unzip it outside the repository (a folder under iCloud Documents can break code signing), and set
+`ZOOM_MACOS_SDK_PATH` in `.env` to the folder that directly contains `ZoomSDK/ZoomSDK.framework`. `sparkie doctor`
+prints the exact file it expects when the path is wrong.
+
+Then build once, and again whenever the SDK or `native/zoom-macos/main.m` changes:
 
 ```bash
 uv run --frozen python scripts/zoom-sanity.py build --platform macos
@@ -29,7 +45,10 @@ uv run --frozen python scripts/zoom-sanity.py check --platform macos   # loads t
 ```
 
 After a build, macOS asks for Keychain access for **SparkieZoom**; choose **Always Allow**, or every join will ask
-again.
+again. The check prints `SDK_LOAD_CHECK_OK` when the SDK loads. The build installs the helper under
+`~/Library/Application Support/Sparkie/ZoomReceivers/`, outside the repository, and signs it ad hoc unless your
+login keychain holds a code-signing certificate named **Sparkie Local Codesign** (or `SPARKIE_CODESIGN_IDENTITY`
+names another one). With ad-hoc signing every rebuild counts as a new app, so the Keychain prompt comes back.
 
 ## 3. Which meetings it can join
 
@@ -49,8 +68,14 @@ is already in the meeting. The launcher gets one for each join after **Sign in w
 
 ## 4. In the meeting
 
-The host must admit Sparkie from the waiting room and allow its recording request, since Sparkie needs raw meeting
-audio. Admission, raw-audio permission and sharing permission are separate, and Sparkie reports each one it is
+Sparkie needs raw meeting audio, which Zoom treats as recording. The host account must allow it once: in the
+[Zoom web portal](https://zoom.us/profile/setting?tab=recording), under **Settings → Recording**, turn on **Record
+to computer files**, and under **Who can request host permission to record?** tick internal and external
+participants ([Zoom's guide](https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0063640)). If the
+toggle is greyed out, an administrator has locked it. Meetings that admit only signed-in users can also refuse
+Sparkie, which joins without a Zoom sign-in unless you use **Sign in with Zoom**.
+
+In each meeting the host must admit Sparkie from the waiting room and allow its recording request. Admission, raw-audio permission and sharing permission are separate, and Sparkie reports each one it is
 waiting for. Sparkie silences its own copy of the meeting audio, so running Zoom and Sparkie on one computer does not
 play the meeting twice.
 

@@ -13,44 +13,102 @@ from .voice_config import macos_tts_available, voice_configuration
 from .zoom_config import selected_platform, sdk_path, sdk_present
 
 
+ROOT = Path(__file__).resolve().parents[2]
+LOGIN_STATUS = {"codex": ["codex", "login", "status"], "claude": ["claude", "auth", "status"]}
+LOGIN_COMMAND = {"codex": "codex login", "claude": "claude auth login"}
+
+
+def _run(command, timeout=15):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _node_version():
+    done = _run(["node", "--version"]) if shutil.which("node") else None
+    try:
+        return tuple(int(part) for part in (done.stdout or "").strip().lstrip("v").split(".")[:2])
+    except (AttributeError, ValueError):
+        return None
+
+
+def _frontend_installed():
+    return (ROOT / "frontend/node_modules/vite/bin/vite.js").is_file()
+
+
+def _helper_built():
+    from .zoom_macos import paths
+    return paths(ROOT)[2].is_file()
+
+
+def _needs_openrouter():
+    fast = (os.getenv("SPARKIE_FAST_MODEL") or "jev").strip().lower() != "off"
+    router = (os.getenv("SPARKIE_WAKE_ROUTER") or "").strip().lower()
+    return fast or router == "openrouter"
+
+
+def _backends():
+    """The coding-agent CLIs this configuration starts: the workers' and, unless it is off, the scout's."""
+    found = [os.getenv("SPARKIE_TASK_BACKEND") or "codex"]
+    if (os.getenv("SPARKIE_SCOUT") or "off").strip().lower() != "off":
+        scout = os.getenv("SPARKIE_SCOUT_BACKEND") or "codex"
+        found.append("codex" if scout == "codex-exec" else scout)
+    return list(dict.fromkeys(found))
+
+
 def doctor():
+    """Local checks only: no API is called and nothing joins Zoom. Each MISSING line says how to fix it."""
     try:
         provider, _, voice_keys = voice_configuration()
         target = selected_platform()
     except ValueError as error:
         print(str(error))
         return 1
-    checks = {name: bool(os.getenv(name)) for name in (*voice_keys,
-              "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET")}
+    checks = {}
+
+    def check(name, present, fix=""):
+        checks[name] = bool(present)
+        print(f"{'OK     ' if present else 'MISSING'} {name}" + ("" if present or not fix else f"  -> {fix}"))
+
+    for key in voice_keys:
+        check(key, os.getenv(key), "add it to .env")
+    if _needs_openrouter():
+        check("OPENROUTER_API_KEY", os.getenv("OPENROUTER_API_KEY"),
+              "add it to .env, or set SPARKIE_FAST_MODEL=off for the slower checks without it")
+    for key in ("ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET"):
+        check(key, os.getenv(key), "the Meeting SDK app's Client ID and Secret (docs/zoom.md)")
     if provider == "tinker":
-        checks["MACOS_TTS"] = macos_tts_available()
-    checks["ZOOM_SDK_FILES"] = sdk_present(target, sdk_path(target))
+        check("MACOS_TTS", macos_tts_available(), "Tinker voices need macOS speech synthesis")
+    sdk = sdk_path(target)
     if target == "macos":
-        checks["MACOS_HOST"] = platform.system() == "Darwin"
-        checks["XCODE_AVAILABLE"] = False
-        if checks["MACOS_HOST"] and shutil.which("xcodebuild"):
-            try:
-                checks["XCODE_AVAILABLE"] = subprocess.run(
-                    ["xcodebuild", "-version"], stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, timeout=10).returncode == 0
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+        check("ZOOM_SDK_FILES", sdk_present(target, sdk),
+              f"ZOOM_MACOS_SDK_PATH must name the unzipped folder that contains ZoomSDK/ZoomSDK.framework; "
+              f"looked for {sdk / 'ZoomSDK/ZoomSDK.framework/Headers/ZoomSDK.h'}")
+        mac = platform.system() == "Darwin"
+        check("MACOS_HOST", mac, "the Zoom helper runs on macOS only")
+        xcode = mac and shutil.which("xcodebuild") and getattr(_run(["xcodebuild", "-version"]), "returncode", 1) == 0
+        check("XCODE_AVAILABLE", xcode, "install Xcode, open it once, then run "
+              "sudo xcode-select -s /Applications/Xcode.app && sudo xcodebuild -license accept")
+        check("ZOOM_HELPER_BUILT", _helper_built(),
+              "uv run --frozen python scripts/zoom-sanity.py build --platform macos")
     else:
-        checks["DOCKER_RUNNING"] = False
-        if shutil.which("docker"):
-            try:
-                checks["DOCKER_RUNNING"] = subprocess.run(
-                    ["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
-                ).returncode == 0
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-    for name, present in checks.items():
-        print(f"{'OK     ' if present else 'MISSING'} {name}")
-    backend = os.getenv('SPARKIE_TASK_BACKEND') or 'codex'
-    checks['TASK_CLI'] = shutil.which(backend) is not None
-    print(f"Task backend: {backend}; CLI: {'found' if checks['TASK_CLI'] else 'missing'}")
-    print(f"Zoom platform: {target}; host architecture: {platform.machine()}; SDK must match its runtime architecture.")
-    print("Presence check only; this does not authenticate keys, verify SDK compatibility or join Zoom.")
+        check("ZOOM_SDK_FILES", sdk_present(target, sdk), f"ZOOM_SDK_PATH must contain h/ and libmeetingsdk.so; looked in {sdk}")
+        docker = shutil.which("docker") and getattr(_run(["docker", "info"], 5), "returncode", 1) == 0
+        check("DOCKER_RUNNING", docker, "start Docker")
+    version = _node_version()
+    check("NODE_22_12", version is not None and version >= (22, 12), "install Node.js 22.12 or newer")
+    check("FRONTEND_INSTALLED", _frontend_installed(), "npm --prefix frontend ci")
+    for backend in _backends():
+        if not shutil.which(backend):
+            check(f"{backend.upper()}_CLI", False, f"install the {backend} CLI (README, step 1)")
+        elif backend in LOGIN_STATUS:
+            check(f"{backend.upper()}_LOGIN", getattr(_run(LOGIN_STATUS[backend]), "returncode", 1) == 0,
+                  LOGIN_COMMAND[backend])
+        else:
+            check(f"{backend.upper()}_CLI", True)
+    print(f"Zoom platform: {target}; host architecture: {platform.machine()}; the SDK must match it.")
+    print("Local checks only: keys are not tried, and nothing joins Zoom.")
     return 0 if all(checks.values()) else 1
 
 

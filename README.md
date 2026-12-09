@@ -102,53 +102,121 @@ measured end to end.
 
 ## Quick start
 
-Sparkie is a research prototype, and the tested path is **macOS + Zoom + English**.
+Sparkie is a research prototype, and the tested path is **macOS + Zoom + English**. Set aside about an hour the
+first time, most of it for the Zoom app. Each step ends with a check, and `uv run --frozen sparkie doctor` tells you
+what is still missing, with the fix for each item.
 
-**You need** an Apple Silicon Mac with Xcode, the [Zoom Meeting SDK](docs/zoom.md) for macOS, Python 3.11+ with
-[uv](https://docs.astral.sh/uv/), Node.js 22.12+, and a logged-in [Codex CLI](https://github.com/openai/codex)
-(`codex login`) for the workers and the scout. To use Claude Code instead (`claude auth login`), set
-`SPARKIE_TASK_BACKEND=claude` and `SPARKIE_SCOUT_BACKEND=claude` in `.env`.
+> [!WARNING]
+> Sparkie's workers are coding agents that run in this folder with file, shell and network access and no approval
+> prompts, using the accounts your Codex or Claude login gives them. Run it only where you are comfortable letting an
+> agent act, and treat the records it keeps under `output/` as meeting data.
+
+### What you need
+
+| | Used for | Where to get it | Cost in our meetings |
+|---|---|---|---|
+| Apple Silicon Mac with Xcode | the Zoom helper | Mac App Store | |
+| OpenAI API key | the voice, GPT-Realtime-2.1 | [platform.openai.com](https://platform.openai.com/api-keys) | about $0.50–1.20 per 15–25 minutes |
+| Deepgram API key | a transcript for each speaker | [console.deepgram.com](https://console.deepgram.com/signup) | $0.0048 per minute per speaker; new accounts get $200 of credit |
+| OpenRouter API key | the wake check and fast watches (Jev) | [openrouter.ai](https://openrouter.ai/settings/keys) | a few cents |
+| Codex CLI, signed in | the scout and the workers | [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) and a ChatGPT plan that includes Codex | your plan's Codex usage, for the whole meeting |
+| Zoom account and Meeting SDK app | joining meetings | [Zoom App Marketplace](https://marketplace.zoom.us/) (step 3) | free |
+
+Claude Code can replace Codex: sign in with `claude auth login` and set `SPARKIE_TASK_BACKEND=claude` and
+`SPARKIE_SCOUT_BACKEND=claude` in `.env`. Without a Deepgram key, set `SPARKIE_STT=openai`: OpenAI then
+transcribes each speaker with the same key, and ends turns a little later.
+
+### 1. Install the tools
+
+Install Xcode from the Mac App Store and open it once. Then, with [Homebrew](https://brew.sh):
+
+```bash
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer && sudo xcodebuild -license accept
+brew install uv node
+npm install -g @openai/codex && codex login
+```
+
+**Check:** `xcodebuild -version` prints a version, `node --version` prints v22.12 or newer, and `codex login status`
+says you are logged in. uv downloads Python 3.11+ by itself if you don't have it.
+
+### 2. Get the code
 
 ```bash
 git clone https://github.com/bowenyu066/sparkie.git && cd sparkie
 uv sync --frozen
 npm --prefix frontend ci
-cp -n .env.example .env
+cp -n .env.example .env && chmod 600 .env
 ```
 
-**Add keys** to the Git-ignored `.env`: `OPENAI_API_KEY` (voice), `DEEPGRAM_API_KEY` (transcription),
-`OPENROUTER_API_KEY` (wake check and fast watches), `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET` (a Zoom Meeting SDK
-app), and `ZOOM_MACOS_SDK_PATH`. The main settings are described in [configuration](docs/configuration.md), and
-`uv run --frozen sparkie doctor` checks most of them without calling any API.
+**Check:** `uv run --frozen sparkie doctor` runs and lists the keys, the SDK and the helper as `MISSING`, with the
+fix next to each.
 
-**Build the Zoom helper** once, and again when the SDK or `native/zoom-macos` changes:
+### 3. Create a Zoom app and download the SDK
+
+1. Sign in to the [Zoom App Marketplace](https://marketplace.zoom.us/) with the Zoom account you will host test
+   meetings from, and create a **General App** under **Develop → Build App**
+   ([Zoom's steps](https://developers.zoom.us/docs/meeting-sdk/get-credentials/)).
+2. Under **Features → Embed**, turn on **Meeting SDK**.
+3. From **Basic Information**, copy the Client ID and Client Secret into `.env` as `ZOOM_CLIENT_ID` and
+   `ZOOM_CLIENT_SECRET`.
+4. Back under **Embed → Meeting SDK**, choose **macOS** and download the SDK (tested with 7.1.5). Unzip it somewhere
+   outside the repository, and set `ZOOM_MACOS_SDK_PATH` in `.env` to the folder that directly contains
+   `ZoomSDK/ZoomSDK.framework`.
+
+**Check:** `doctor` shows `OK ZOOM_SDK_FILES`. Otherwise it prints the exact file it looked for, which tells you
+whether the path is one folder too deep or too shallow. If your organization manages your Zoom account, an administrator may have to let you build apps.
+[Zoom setup](docs/zoom.md) has the details.
+
+### 4. Add the keys
+
+Fill in `OPENAI_API_KEY`, `DEEPGRAM_API_KEY` and `OPENROUTER_API_KEY` in `.env`. Everything else in
+`.env.example` already holds the recommended setup, described in [configuration](docs/configuration.md).
+
+**Check:** `doctor` shows every line `OK` except `ZOOM_HELPER_BUILT`. It checks only that the keys are present, so a
+wrong key shows up at the first join.
+
+### 5. Build the Zoom helper
 
 ```bash
 uv run --frozen python scripts/zoom-sanity.py build --platform macos
+uv run --frozen python scripts/zoom-sanity.py check --platform macos
 ```
 
-**Send Sparkie into a meeting:**
+macOS asks whether **SparkieZoom** may use your Keychain: choose **Always Allow**, or every join asks again.
+Build again whenever the SDK or `native/zoom-macos` changes.
+
+**Check:** the second command prints `SDK_LOAD_CHECK_OK`, and `doctor` now shows every line `OK`.
+
+### 6. Let the host allow recording
+
+Sparkie hears the meeting through Zoom's raw recording, which needs the host's permission. On the host account, open
+the [Zoom web portal](https://zoom.us/profile/setting?tab=recording) → **Settings → Recording**, turn on **Record to
+computer files**, and under **Who can request host permission to record?** tick internal and external participants.
+Leave **Auto approve** off if you want to approve each time.
+
+### 7. Send Sparkie into a meeting
+
+Start a meeting from the account that owns the Zoom app, then run:
 
 ```bash
 uv run --frozen sparkie app
 ```
 
-This opens `http://localhost:5178/join.html`. Enter the meeting number and passcode and press **Send Sparkie**,
-then, as host, admit it from the waiting room and allow its recording request. Until Zoom approves your SDK app,
-Sparkie can join only meetings hosted by the app's own account ([details](docs/zoom.md#3-which-meetings-it-can-join)).
-Then try:
+It opens `http://localhost:5178/join.html`. Enter the meeting number (not a personal room link) and the passcode, and
+press **Send Sparkie**. As host, admit Sparkie from the waiting room and click **Allow** when it asks to record.
+
+**Check:** the launcher shows **In the meeting**, and the board (the **Board** link) shows the transcript as people
+speak. Then try:
 
 > "Hey Sparkie, can you hear me?"
 >
 > "Sparkie, compare the two options we just discussed and put a one-page recommendation on the board."
 
-[Running Sparkie](docs/running.md) covers the command line, the scout's settings, the board, browser and local
-sessions without Zoom, and session records.
-
-> [!WARNING]
-> Workers run in the repository folder with file, shell and network access and no approval prompts. Run Sparkie
-> only in a folder and with accounts you are comfortable letting an agent act in, and treat the records under
-> `output/` as meeting data.
+Until Zoom reviews your app, Sparkie can join only meetings hosted by the account that owns it
+([details](docs/zoom.md#3-which-meetings-it-can-join)). The launcher's two local services keep running after the
+meeting, ready for the next one. [Running Sparkie](docs/running.md) explains how to stop them, and covers the command
+line, the scout's settings, the board, sessions without Zoom, and records. When something goes wrong, see
+[troubleshooting](docs/troubleshooting.md).
 
 ## Repository
 
@@ -159,7 +227,7 @@ sessions without Zoom, and session records.
 | `frontend/` | The launcher, the meeting board, and browser test pages (Vite) |
 | `eval/` | Scripted meetings for offline scout replays, and replay checks for request and result timing |
 | `examples/live-demo/` | The scout briefing and script from our final talk, an example of `SPARKIE_SCOUT_CONTEXT` |
-| `docs/` | [Configuration](docs/configuration.md), [Zoom setup](docs/zoom.md), [running](docs/running.md), [turn-taking](docs/turn-taking.md), [interfaces](docs/interfaces.md) |
+| `docs/` | [Configuration](docs/configuration.md), [Zoom setup](docs/zoom.md), [running](docs/running.md), [troubleshooting](docs/troubleshooting.md), [turn-taking](docs/turn-taking.md), [interfaces](docs/interfaces.md) |
 | `tests/` | Offline tests; none of them call an API |
 
 ## Development
@@ -172,7 +240,8 @@ npm --prefix frontend test
 npm --prefix frontend run build
 ```
 
-The tests check software behavior, not real Zoom audio. `python -m sparkie.scout_replay` replays a recorded or
+The Python tests print a few `ResourceWarning` and slow-task lines; only the final `OK` matters. The tests check
+software behavior, not real Zoom audio. `python -m sparkie.scout_replay` replays a recorded or
 scripted meeting through the scout without Zoom, calling the scout's model for real
 ([eval/meetings](eval/meetings/README.md)).
 
@@ -185,6 +254,8 @@ scripted meeting through the scout without Zoom, calling the scout's model for r
 - **Timing is still imperfect.** A plain "okay" or "yes" from a listener can stop Sparkie mid-sentence, and a result
   can still arrive at an awkward moment.
 - **Audio in, documents out.** Sparkie can share its board, but it does not see other participants' video or screens.
+- **Zoom's terms.** Zoom says its Meeting SDK does not support bots or AI notetakers, so joining meetings beyond
+  your own account needs Zoom's review and may not be allowed ([details](docs/zoom.md)).
 - **Evaluation.** Every live meeting was run by our team, and no one outside it has yet used or rated Sparkie.
 
 ## Credits

@@ -155,17 +155,40 @@ class MacLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Keychain'):
                     zoom_macos.check(root)
 
-    def test_macos_doctor_does_not_require_docker(self):
-        env = dict(ENV, DEEPGRAM_API_KEY='test', OPENAI_API_KEY='test', ZOOM_PLATFORM='macos')
+    def doctor_output(self, **extra):
+        env = dict(ENV, DEEPGRAM_API_KEY='test', OPENAI_API_KEY='test', OPENROUTER_API_KEY='test',
+                   ZOOM_PLATFORM='macos')
+        env.update(extra)
+        env = {key: value for key, value in env.items() if value is not None}
+        done = subprocess.CompletedProcess([], 0, stdout='v22.12.0\n')
         with patch.dict(os.environ, env, clear=True), patch('sparkie.cli.sdk_present', return_value=True), \
              patch('sparkie.cli.platform.system', return_value='Darwin'), \
              patch('sparkie.cli.shutil.which', return_value='/test'), \
-             patch('sparkie.cli.subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as run, \
+             patch('sparkie.cli._helper_built', return_value=True), \
+             patch('sparkie.cli._frontend_installed', return_value=True), \
+             patch('sparkie.cli.subprocess.run', return_value=done) as run, \
              redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(doctor(), 0)
-            self.assertNotIn('DOCKER', output.getvalue())
-            self.assertEqual(run.call_args.args[0], ['xcodebuild', '-version'])
+            code = doctor()
+        return code, output.getvalue(), [call.args[0] for call in run.call_args_list]
 
+    def test_macos_doctor_does_not_require_docker(self):
+        code, output, commands = self.doctor_output()
+        self.assertEqual(code, 0, output)
+        self.assertNotIn('DOCKER', output)
+        self.assertIn(['xcodebuild', '-version'], commands)
+        self.assertIn(['codex', 'login', 'status'], commands)
+
+    def test_doctor_wants_openrouter_only_while_a_fast_model_is_on(self):
+        code, output, _ = self.doctor_output(OPENROUTER_API_KEY=None)
+        self.assertEqual(code, 1)
+        self.assertIn('MISSING OPENROUTER_API_KEY', output)
+        code, output, _ = self.doctor_output(OPENROUTER_API_KEY=None, SPARKIE_FAST_MODEL='off')
+        self.assertEqual(code, 0, output)
+
+    def test_doctor_checks_the_scout_backend_login_too(self):
+        _, _, commands = self.doctor_output(SPARKIE_SCOUT='work', SPARKIE_SCOUT_BACKEND='claude')
+        self.assertIn(['claude', 'auth', 'status'], commands)
+        self.assertIn(['codex', 'login', 'status'], commands)
 
 if __name__ == '__main__':
     unittest.main()

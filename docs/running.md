@@ -22,6 +22,15 @@ when it starts, so a change applies from the next join; the Zoom sign-in setting
 Variables exported in your shell do not reach meetings started from the launcher, so put settings in `.env`. The
 launcher always joins in English (`en-US`).
 
+Both services keep running after `sparkie app` returns and after a meeting ends, and later launches reuse them. To
+stop them, which also ends any meeting still running:
+
+```bash
+lsof -t -iTCP:5178 -iTCP:8790 -sTCP:LISTEN | xargs kill
+```
+
+Their logs are in `.runtime/workspace-services/`.
+
 ### Command line
 
 Put `ZOOM_MEETING_ID` (a number or an invitation link) and an optional `ZOOM_MEETING_PASSWORD` in `.env`, then:
