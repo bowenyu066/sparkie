@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -172,6 +173,39 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
         self.assertEqual(outcomes, [('not_delivered', 'voice_chose_silence')])
+
+    def cued_request(self):
+        request, outcomes = self.speech_request([None])
+        request.cue, request.cued = 'the presenter says they do not remember who measured it', True
+        return request, outcomes
+
+    async def test_a_plan_released_by_its_cue_is_said_after_a_short_pause(self):
+        # Its moment was just confirmed; the voice declined such an offer in 2 of 6 live runs (2026-12-09).
+        request, outcomes = self.cued_request()
+        self.agent.queue_speech(request)
+        self.agent.last_user_stop = time.monotonic() - 0.4
+        await self.agent._scout_speech()
+        text = self.sent[0]['item']['content'][0]['text']
+        self.assertIn('Hall B seats 300', text)
+        self.assertNotIn('no longer fits', text)
+        uncued, _ = self.speech_request([None])
+        self.agent.queue_speech(uncued)
+        self.agent.response_id = self.agent.response_pending = None
+        self.agent.answering, self.sent = None, []
+        await self.agent._scout_speech()
+        self.assertEqual(self.sent, [], 'an unprompted remark still waits 0.75 s')
+
+    async def test_a_cued_plan_is_not_dropped_by_remain_silent(self):
+        request, outcomes = self.cued_request()
+        self.agent.queue_speech(request)
+        await self.agent._scout_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
+                                 'call_id': 'c', 'name': 'remain_silent', 'arguments': '{}'})
+        self.assertIn('say_it_now', self.sent[-1]['item']['output'])
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
+        self.assertEqual(self.sent[-1]['type'], 'response.create', 'asked again, to say it')
+        self.assertEqual(outcomes, [])
 
     async def test_planner_speech_cannot_start_work(self):
         request, outcomes = self.speech_request([None])
