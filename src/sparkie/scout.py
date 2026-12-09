@@ -1361,6 +1361,8 @@ class Scout:
             self._record(request.item_id, {'response': 'accepted' if accepted else 'declined',
                                            'response_line': line['n']})
             self.emit('fast_offer_answered', item_id=request.item_id, accepted=accepted, line=line['n'])
+            if accepted and callable(getattr(self.voice, 'offer_accepted', None)):
+                self.voice.offer_accepted(request.item_id)  # the voice hears the yes too; it must not start it again
             if not accepted:
                 self.poke(f"{line['speaker']} declined Sparkie's offer on item {request.item_id} (code recorded it)")
             elif 'ask' in request.on_yes:

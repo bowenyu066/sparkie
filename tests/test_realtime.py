@@ -145,6 +145,17 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
         self.assertEqual(outcomes, [('handed_to_voice', None)])
 
+    async def test_a_yes_to_the_scouts_offer_does_not_start_the_work_twice(self):
+        async def call(arguments, call_id):
+            await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
+                                     'call_id': call_id, 'name': 'delegate_task', 'arguments': arguments})
+        self.agent.offer_accepted('i1')
+        await call('{"request": "find the turn-gap study"}', 'c1')
+        self.assertEqual(self.tasks.count, 0)
+        self.assertIn('already_started', json.dumps(self.sent))
+        await call('{"request": "something else"}', 'c2')  # only once
+        self.assertEqual(self.tasks.count, 1)
+
     async def test_scout_speech_the_voice_chose_not_to_say_is_not_delivered(self):
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)
