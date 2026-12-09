@@ -82,9 +82,10 @@ def doctor():
         check("MACOS_TTS", macos_tts_available(), "Tinker voices need macOS speech synthesis")
     sdk = sdk_path(target)
     if target == "macos":
+        named = os.getenv("ZOOM_MACOS_SDK_PATH") or os.getenv("ZOOM_SDK_PATH")
         check("ZOOM_SDK_FILES", sdk_present(target, sdk),
-              f"ZOOM_MACOS_SDK_PATH must name the unzipped folder that contains ZoomSDK/ZoomSDK.framework; "
-              f"looked for {sdk / 'ZoomSDK/ZoomSDK.framework/Headers/ZoomSDK.h'}")
+              "set ZOOM_MACOS_SDK_PATH in .env to the unzipped SDK folder that contains ZoomSDK/ZoomSDK.framework"
+              + (f"; looked for {sdk / 'ZoomSDK/ZoomSDK.framework/Headers/ZoomSDK.h'}" if named else ""))
         mac = platform.system() == "Darwin"
         check("MACOS_HOST", mac, "the Zoom helper runs on macOS only")
         xcode = mac and shutil.which("xcodebuild") and getattr(_run(["xcodebuild", "-version"]), "returncode", 1) == 0

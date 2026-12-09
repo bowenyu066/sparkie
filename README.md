@@ -136,16 +136,20 @@ brew install uv node
 npm install -g @openai/codex && codex login
 ```
 
+For Claude Code instead of Codex, run `npm install -g @anthropic-ai/claude-code && claude auth login`.
+
 **Check:** `xcodebuild -version` prints a version, `node --version` prints v22.12 or newer, and `codex login status`
-says you are logged in. uv downloads Python 3.11+ by itself if you don't have it.
+(or `claude auth status`) says you are logged in. uv downloads Python 3.11+ by itself if you don't have it.
 
 ### 2. Get the code
+
+Clone it outside iCloud-synced folders such as Documents and Desktop, which can break code signing in step 5.
 
 ```bash
 git clone https://github.com/bowenyu066/sparkie.git && cd sparkie
 uv sync --frozen
 npm --prefix frontend ci
-cp -n .env.example .env && chmod 600 .env
+[ -f .env ] || cp .env.example .env; chmod 600 .env
 ```
 
 **Check:** `uv run --frozen sparkie doctor` runs and lists the keys, the SDK and the helper as `MISSING`, with the
@@ -154,8 +158,10 @@ fix next to each.
 ### 3. Create a Zoom app and download the SDK
 
 1. Sign in to the [Zoom App Marketplace](https://marketplace.zoom.us/) with the Zoom account you will host test
-   meetings from, and create a **General App** under **Develop → Build App**
-   ([Zoom's steps](https://developers.zoom.us/docs/meeting-sdk/get-credentials/)).
+   meetings from, and build a new **General App**, **User-managed**
+   ([Zoom's steps](https://developers.zoom.us/docs/meeting-sdk/get-credentials/)). For meetings you host, Sparkie
+   needs no scopes and no Local Test. If Zoom asks for an OAuth redirect URL, enter
+   `https://127.0.0.1:5178/api/zoom/callback`, which **Sign in with Zoom** uses later.
 2. Under **Features → Embed**, turn on **Meeting SDK**.
 3. From **Basic Information**, copy the Client ID and Client Secret into `.env` as `ZOOM_CLIENT_ID` and
    `ZOOM_CLIENT_SECRET`.
@@ -203,7 +209,9 @@ uv run --frozen sparkie app
 ```
 
 It opens `http://localhost:5178/join.html`. Enter the meeting number (not a personal room link) and the passcode, and
-press **Send Sparkie**. As host, admit Sparkie from the waiting room and click **Allow** when it asks to record.
+press **Send Sparkie**. As host, admit Sparkie from the waiting room and click **Allow** when it asks to record. On
+the first join macOS may ask whether SparkieZoom may use the microphone and camera: allow both. The camera is never
+opened, since Sparkie sends its board as video.
 
 **Check:** the launcher shows **In the meeting**, and the board (the **Board** link) shows the transcript as people
 speak. Then try:

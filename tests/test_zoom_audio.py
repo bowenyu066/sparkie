@@ -315,7 +315,11 @@ class ZoomVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.meeting._joining = True
         self.meeting.reader.feed_data(packet(b'A', b'\x01\x00' * 320) * 1001)
         task = asyncio.create_task(self.meeting.receive())
-        await asyncio.sleep(.1)
+        # Wait for the whole burst rather than a fixed time: a loaded machine can need more than 0.1 s.
+        for _ in range(500):
+            if self.meeting.startup_frames_discarded >= 1001:
+                break
+            await asyncio.sleep(.01)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         self.assertIsNone(self.meeting.failure)

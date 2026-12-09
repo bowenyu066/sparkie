@@ -4,13 +4,14 @@ Sparkie reads `.env` in the repository root, and exported variables take precede
 holds the recommended setup:
 
 ```bash
-cp -n .env.example .env
+[ -f .env ] || cp .env.example .env
 chmod 600 .env
 uv run --frozen sparkie doctor    # checks keys, CLIs and SDK files without calling any API
 ```
 
-`doctor` never prints secrets. It checks the voice and Zoom keys, the selected worker CLI and the SDK files, but
-not `OPENROUTER_API_KEY`, and it does not prove that a key works or that Sparkie may join a meeting. The
+`doctor` never prints secrets. It checks that the keys this configuration needs are present (OpenRouter's only while
+a fast model is on), the SDK files, Xcode, the helper build, Node, the frontend install, and the login of each
+coding-agent CLI the workers and scout use. It does not prove that a key works or that Sparkie may join a meeting. The
 "Default" column below is the value the code uses when a setting is empty; `.env.example` sets some of them
 differently, as noted.
 

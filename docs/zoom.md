@@ -16,7 +16,8 @@ Sparkie's video or as a screen share. A Linux Docker build from an earlier versi
 1. Sign in to the [Zoom App Marketplace](https://marketplace.zoom.us/) with the account that will host your test
    meetings. You need to be the account's owner or admin, or have the Zoom for developers role; on a personal
    account you are the owner. A school or company account may need an administrator to grant this.
-2. Under **Develop → Build App**, create a **General App**, and choose **User-managed** if asked.
+2. Build a new **General App**, and choose **User-managed** if asked. For meetings you host, Sparkie needs no
+   scopes and no Local Test; if Zoom asks for an OAuth redirect URL, enter the one in section 3.
 3. Under **Features → Embed**, turn on **Meeting SDK**.
 4. Copy the Client ID and Client Secret from **Basic Information** into `.env` as `ZOOM_CLIENT_ID` and
    `ZOOM_CLIENT_SECRET`. These are the app's own credentials, not Server-to-Server OAuth credentials. Sparkie signs
