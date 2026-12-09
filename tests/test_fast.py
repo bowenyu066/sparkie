@@ -158,6 +158,15 @@ class FastCheckTests(unittest.IsolatedAsyncioTestCase):
         await self.line('Ann', 'how many languages.')  # ends it; the cue itself is not in this line
         self.assertIsNone(request.check())
 
+    async def test_the_line_that_cues_a_plan_does_not_also_settle_it(self):
+        # Live 2026-12-09: on the cue line itself "settled" scored 0.58 and 0.60, against a 0.7 drop.
+        for key in ('cue', 'fits'):
+            self.fast.when(key, 'measured')
+        self.fast.when('settled', 'measured', p=.8)
+        await self.plan({**OFFER, 'deliver_when': {'cue': 'someone says they do not remember who measured it'}})
+        await self.line('Ann', "Honestly, I don't remember who measured that.")
+        self.assertIsNone(self.voice.requests[0].check())
+
     async def test_a_cue_heard_mid_sentence_is_not_released_if_the_plan_stops_fitting(self):
         self.fast.when('cue', 'measured')
         self.fast.when('fits', 'measured')
