@@ -42,6 +42,8 @@ point being made.
     SPARKIE_SCOUT_CONTEXT=presentation/live-demo/scout-briefing.md
     SPARKIE_FAST_MODEL=jev          # needs OPENROUTER_API_KEY
     SPARKIE_WAKE_ROUTER=fast        # wake check on Jev (~0.1 s), not luna (~0.7 s)
+    SPARKIE_STT=deepgram            # needs DEEPGRAM_API_KEY
+    SPARKIE_TURN_DETECTION=fast     # turn text ~0.4 s after speech ends, not ~1.4 s (branch voice/fast-turns)
 
 The briefing tells the scout the talk outline, has it pre-queue the offer as a held plan on its first
 call (released by a fast check on the planted line, so no scout call sits between the line and the
