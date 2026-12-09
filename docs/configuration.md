@@ -89,9 +89,10 @@ The older `SPARKIE_DISPATCHER*` names are still read when the matching `SPARKIE_
 | `SPARKIE_ZOOM_AUTO_WORKSPACE` | `1` | Start or reuse the workspace services before joining; `0` to run them yourself |
 | `SPARKIE_WORKSPACE_SERVER` | `127.0.0.1:8790` | Workspace backend address |
 | `SPARKIE_WEB_PORT` | `5178` | Frontend port (export it when you run `npm --prefix frontend run dev` yourself) |
+| `SPARKIE_WEB_HOST` | `127.0.0.1` | Address the frontend listens on; `0.0.0.0` opens it to your network (see below) |
 | `SPARKIE_INPUT_DEVICE`, `SPARKIE_OUTPUT_DEVICE` | system default | Native audio devices for `sparkie local`; list them with `sparkie devices` |
 
-The workspace server has no user authentication. It binds to loopback by default, but the frontend listens on every
-network interface and forwards `/workspace-api` to it, so meetings, transcripts and documents are reachable from your
-local network while the frontend runs. Use Sparkie only on networks you trust. Keep
+The workspace server and the frontend have no user authentication, so both listen only on this machine by default.
+Setting `SPARKIE_WEB_HOST=0.0.0.0` (or binding `sparkie workspace --host` to another address) makes meetings,
+transcripts and documents readable by anyone on your network, so do that only on a network you trust. Keep
 keys, SDK binaries and the `output/` session records out of Git.
