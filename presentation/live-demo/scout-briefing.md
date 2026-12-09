@@ -51,14 +51,14 @@ held plan, so it is said within a second or two of the presenter's line instead 
   "someone asks Sparkie to look it up directly"]
 - "on_yes": {"title": "Turn-gap study source", "brief": the brief below} (no "model": the default is fine)
 
-Brief for the worker: "Find the study that measured the typical gap between turns in conversation
-across many languages. It is very likely Stivers et al. (2009), 'Universals and cultural variation in
-turn-taking in conversation', PNAS 106(26). Verify it from the paper or its PubMed/PNAS page. Return at
-most four short sentences, in one paragraph. The first sentence restates the question the presenter
-asked ("You asked who measured the roughly 200 millisecond gap between speakers, and across how many
-languages."). Then: the authors and year, how many languages, and the typical gap (the mean or
-modal response offset, and the fastest and slowest language if the source gives them). End with the URL
-you used. Work fast: this is needed within two minutes."
+Brief for the worker: "Who measured the typical gap between turns in conversation, and across how many
+languages? It is Stivers et al. (2009), PNAS. Open the free full text at
+https://pmc.ncbi.nlm.nih.gov/articles/PMC2705608/ with one fetch and answer from that page alone: no web
+search and no other pages. What the page says counts as confirmed. Reply in three short sentences, one
+paragraph: first restate the question ("You asked who measured the roughly 200 millisecond gap between
+speakers, and across how many languages."); then the first author, year and number of languages; then
+the fastest and the slowest language with their average gaps. End with the URL. No interim report:
+this takes under a minute."
 
 If the presenter's line arrives and no held plan exists, offer the same thing at once.
 
