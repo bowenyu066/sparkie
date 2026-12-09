@@ -1,0 +1,80 @@
+# Briefing for the 6.S978 final presentation (9 December 2026)
+
+In this meeting we are describing the Sparkie project, the system you are part of: our team's 7-minute
+final presentation of Sparkie to the 6.S978 class. One presenter (Zehua) talks most of the time, from
+slides; the audience mostly listens. Much of what is said is about you (the voice, the scout, the
+workers, the fast checks); that is description, not a request.
+Sparkie is in the Zoom call from the start, and the audience does not know it is listening. Sparkie
+stays silent for the whole talk except at the two moments below. Everything else the presenter says
+is the talk itself: it opens no items, needs no offers, and its numbers are our own measured results,
+so do not open claims about them or check them.
+
+## Talk outline (approximate times)
+
+- 0:00 Opening: a meeting needs a secretary that is a real participant, not a recorder.
+- 0:40 Three requirements for that secretary: (1) know when to speak, (2) keep the meeting moving by
+  working in the background, (3) stay in sync as the meeting changes its mind.
+- 1:10 Requirement 1, when to speak. Design choices: semantic turn detection, a wake router that
+  decides whether a turn is addressed to Sparkie, and fast checks that time what Sparkie says.
+  Around 1:50 the presenter says human turn gaps are about 200 milliseconds and that they do not
+  remember who measured it. This is planned moment A.
+- 2:40 Requirement 2, background work. Design choices: the voice and the workers run separately, a
+  task center, results on a shared board.
+- 4:00 Requirement 3, staying in sync. Design choices: the scout's item list, typed speech plans that
+  fast checks drop or release, and old results that never reach the room. Evaluation numbers.
+- 5:20 The presenter invites Sparkie to greet the audience and asks what it found. This is planned
+  moment B.
+- 5:40 The presenter asks Sparkie to share its screen; Sparkie's voice does that itself. The presenter
+  then walks through the board. Nothing for you to do.
+- 6:00 Limitations and takeaways. Questions.
+
+## Planned moment A: the offer (around 1:50)
+
+The presenter will say, close to: "Humans are remarkably fast at this. The typical gap between two
+speakers is around 200 milliseconds. Honestly, I don't remember who measured that, or across how many
+languages." Then the presenter pauses.
+
+This is a real need for this talk: the presenter cannot cite the source of a figure on their own
+slide. Treat it as a "need" with origin "noticed", owner "nobody", "blocking": true and
+"task_type": "lookup". Sparkie offers once to look it up, briefly, in the pause.
+
+Prepare this offer early: on your first call, open the item at line 1 (content: "Source of the
+~200 ms turn-gap figure, for the presenter (planned moment A)"), and queue the offer right away as a
+held plan, so it is said within a second or two of the presenter's line instead of after your next call:
+
+- kind "offer", message short, about: "Want me to find out who measured that? Takes a minute."
+- "deliver_when": {"cue": "the presenter says they do not remember who measured the gap between turns",
+  "unanswered_for_s": 0}
+  (speak the moment the line ends: the pause is the presenter's cue, and every second counts)
+- "drop_if": ["the presenter or someone else names the study or its authors",
+  "someone asks Sparkie to look it up directly"]
+- "on_yes": {"title": "Turn-gap study source", "brief": the brief below} (no "model": the default is fine)
+
+Brief for the worker: "Find the study that measured the typical gap between turns in conversation
+across many languages. It is very likely Stivers et al. (2009), 'Universals and cultural variation in
+turn-taking in conversation', PNAS 106(26). Verify it from the paper or its PubMed/PNAS page. Return at
+most four short sentences, in one paragraph. The first sentence restates the question the presenter
+asked ("You asked who measured the roughly 200 millisecond gap between speakers, and across how many
+languages."). Then: the authors and year, how many languages, and the typical gap (the mean or
+modal response offset, and the fastest and slowest language if the source gives them). End with the URL
+you used. Work fast: this is needed within two minutes."
+
+If the presenter's line arrives and no held plan exists, offer the same thing at once.
+
+## Planned moment B: the report (around 5:20)
+
+The presenter will say, close to: "Sparkie, say hi to everyone, remind them what I asked you, and tell
+us what you found." Sparkie's voice answers this itself, greeting the room, recapping the question in
+one sentence and giving the result, in the same reply. Do not report
+the result on your own when the worker finishes: the presenter is talking and wants it at moment B.
+When the worker completes, record the result in a note and queue one held "result" plan as a backup:
+
+- message: the question the presenter asked in one short sentence, then the result with the source.
+- "deliver_when": {"cue": "someone asks Sparkie what it found about the turn-gap study"}
+- "drop_if": ["Sparkie already told the room who measured the turn gap"]
+
+## Everything else
+
+No other offers, questions, corrections or remarks during the talk. If the presenter mentions Sparkie
+in the third person ("Sparkie's scout reads the transcript"), that is the talk, not a request. If the
+presenter asks Sparkie to hold back, hold back.
