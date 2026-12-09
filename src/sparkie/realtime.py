@@ -92,7 +92,7 @@ TOOLS = [
 ]
 
 
-OFFER_ANSWER_SECONDS = 20.0  # a hand-off this soon after a yes to the scout's offer is that yes
+OFFER_ANSWER_SECONDS = 6.0  # a hand-off this soon after a yes to the scout's offer is that yes (seen: 1-3 s)
 
 
 # Notes sent to the voice model during a meeting (module-level so offline replays use the same words).
@@ -1744,10 +1744,12 @@ class RealtimeAgent:
                         result = await self.screen.start()
                     else:
                         result = await self.screen.stop()
-                elif name == 'delegate_task' and self._answers_accepted_offer():
-                    result = {'status': 'already_started', 'note': 'This yes accepted the offer you just made, and '
-                              'that work already started by itself. Do not start it again or call task_status; '
-                              'acknowledge in a few words, such as "On it."'}
+                elif name == 'delegate_task' and (title := self._answers_accepted_offer()):
+                    result = {'status': 'already_started', 'started': title,
+                              'note': 'This yes accepted the offer you just made, and that work already started by '
+                                      'itself. Do not start it again or call task_status; acknowledge in a few words, '
+                                      'such as "On it." Only if your request is different work, call delegate_task '
+                                      'again: it will start.'}
                     self.emit('delegate_skipped', reason='scout_offer_accepted')
                 elif name == 'delegate_task':
                     extra = {'artifact_title': arguments['artifact_title']} if 'artifact_title' in arguments else {}
@@ -2067,16 +2069,17 @@ class RealtimeAgent:
                        (not output.finished or output.played_ms() < output.generated // 48)
                        for output in getattr(self.audio, 'outputs', {}).values())
 
-    def offer_accepted(self, item_id):
+    def offer_accepted(self, item_id, title):
         """The scout heard a yes to its offer and started the work: the next hand-off soon after is that same yes."""
-        self.accepted_offer = (item_id, time.monotonic())
+        self.accepted_offer = (title, time.monotonic())
 
     def _answers_accepted_offer(self):
-        """Once, within OFFER_ANSWER_SECONDS of a yes the scout acted on, a hand-off is that yes."""
+        """Once, within OFFER_ANSWER_SECONDS of a yes the scout acted on, a hand-off is that yes: the title of the
+        work started, else None."""
         if self.accepted_offer is None or time.monotonic() - self.accepted_offer[1] > OFFER_ANSWER_SECONDS:
-            return False
-        self.accepted_offer = None
-        return True
+            return None
+        title, self.accepted_offer = self.accepted_offer[0], None
+        return title
 
     def queue_speech(self, request):
         """The scout asks to say something unprompted. Spoken by notify_tasks when the floor is free."""
