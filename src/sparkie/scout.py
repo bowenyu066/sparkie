@@ -26,11 +26,11 @@ import time
 from typing import Callable
 
 from .fast import Watch, Watcher, holds
-from .providers import SENTENCE_END
 from .items import CLOSED, ItemError, _text
 from .names import alias_note
 
 
+SENTENCE_END = ('.', '?', '!', '。', '？', '！')  # a line ending in one of these ends a sentence
 MAX_ACTIONS = 20
 MAX_REPLY = 32 * 1024
 MAX_BRIEF = 4000
