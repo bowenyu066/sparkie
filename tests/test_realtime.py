@@ -207,6 +207,22 @@ class RealtimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent[-1]['type'], 'response.create', 'asked again, to say it')
         self.assertEqual(outcomes, [])
 
+    async def test_a_lead_in_then_silence_is_not_delivered(self):
+        # Live 2026-12-09: "Quick thought here while you keep talking." then remain_silent counted as said.
+        request, outcomes = self.speech_request([None])
+        self.agent.queue_speech(request)
+        await self.agent._scout_speech()
+        await self.agent.handle({'type': 'response.created', 'response': {'id': 'r'}})
+        import threading
+        from types import SimpleNamespace
+        self.audio.outputs['a1'] = SimpleNamespace(item_id='a1', generated=48000, finished=True,
+                                                   cancelled=threading.Event(), played_ms=lambda now=None: 1000)
+        self.agent.answering['items'].add('a1')  # the lead-in played in full
+        await self.agent.handle({'type': 'response.function_call_arguments.done', 'response_id': 'r',
+                                 'call_id': 'c', 'name': 'remain_silent', 'arguments': '{}'})
+        await self.agent.handle({'type': 'response.done', 'response': {'id': 'r', 'status': 'completed'}})
+        self.assertEqual(outcomes, [('not_delivered', 'voice_chose_silence')])
+
     async def test_planner_speech_cannot_start_work(self):
         request, outcomes = self.speech_request([None])
         self.agent.queue_speech(request)

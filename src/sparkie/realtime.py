@@ -1079,8 +1079,10 @@ class RealtimeAgent:
         if self.answering is not None and self.answering.get('complete') and not self._answer_playing(self.answering):
             answering, self.answering = self.answering, None
             if answering.get('speech') is not None:
-                answering['speech'].done(*(('handed_to_voice',) if self._answer_heard(answering) else
-                                           ('not_delivered', 'voice_chose_silence') if not answering['items'] else
+                answering['speech'].done(*(('handed_to_voice',) if self._answer_heard(answering) and
+                                       not answering.get('silent') else
+                                           ('not_delivered', 'voice_chose_silence')
+                                           if answering.get('silent') or not answering['items'] else
                                            ('not_delivered', 'cut_off')))
 
     def _addressed_reply_done(self, response_id, status):
@@ -1781,6 +1783,8 @@ class RealtimeAgent:
                     self.emit('planner_silence_refused', request_id=self.answering['speech'].request_id)
                 elif name == 'remain_silent':
                     result = {'acknowledged': True}
+                    if for_planner:
+                        self.answering['silent'] = True  # a lead-in may have played, but not the message
                     self.emit('realtime_silent')
                 elif name in ('list_artifacts', 'present_artifact', 'hide_artifact'):
                     action = {'list_artifacts': 'list', 'present_artifact': 'present', 'hide_artifact': 'clear'}[name]
