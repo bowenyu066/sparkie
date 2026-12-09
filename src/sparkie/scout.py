@@ -26,6 +26,7 @@ import time
 from typing import Callable
 
 from .fast import Watch, Watcher, holds
+from .providers import SENTENCE_END
 from .items import CLOSED, ItemError, _text
 from .names import alias_note
 

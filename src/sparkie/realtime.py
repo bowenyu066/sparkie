@@ -623,6 +623,7 @@ class RealtimeAgent:
         self.wake_context = deque(maxlen=CONTEXT_TURNS)
         self.wake_assistant_items = set()
         self.wake_failures = 0
+        self.early_checks = set()  # wake checks on partial text (speculate); answers land in the fast model's memory
         # Requests from the background scout to say something unprompted (scout.SpeechRequest).
         self.speech_requests = []
         # When someone accepts an offer the scout made, the scout starts its worker at once. The voice also hears
@@ -826,17 +827,7 @@ class RealtimeAgent:
         sequence = (spoken_at if isinstance(spoken_at, (int, float)) else float('inf'), self.turn_sequence)
         if self.wake_router is not None and self.wake_closed:
             return
-        # Snapshot before appending current; rejected discussion is context too.
-        context = [dict(entry) for entry in self.wake_context]
-        # Transcription often splits one utterance ("Sparkie..." / "what time is the handoff?"): an unfinished
-        # line just before, from the same speaker moments earlier, is judged with this one, and a reply to it
-        # covers this. A finished sentence stays context: with one mixed stream every speaker is unknown.
-        last, continues = self.last_human_line, None
-        if (last is not None and last[0] == speaker_id and float('inf') not in (last[1], sequence[0]) and
-                sequence[0] - last[1] <= SAME_TURN_MS and _unfinished(last[3])):
-            continues = last[2]
-        if context and context[-1]['role'] == 'human':
-            context[-1]['same_turn'] = continues is not None
+        context, continues = self._wake_view(speaker_id, sequence[0])
         self.last_human_line = (speaker_id, sequence[0], sequence, text)
         if self.wake_router is not None:
             self.wake_context.append({'role': 'human', 'text': text,
@@ -872,6 +863,38 @@ class RealtimeAgent:
         await self._apply_zoom_decision(decision, selected, context_entered=context_entered, speaker=speaker_label(speaker, speaker_id),
                                         event_id=event_id, sequence=sequence, context_line=context_line,
                                         continues=continues)
+
+    def _wake_view(self, speaker_id, spoken_at):
+        """The wake check's context for a line from speaker_id that ended at spoken_at, and the line it
+        continues (or None). Reads only, so an early check builds the same prompt as the real one."""
+        # Snapshot before appending current; rejected discussion is context too.
+        context = [dict(entry) for entry in self.wake_context]
+        # Transcription often splits one utterance ("Sparkie..." / "what time is the handoff?"): an unfinished
+        # line just before, from the same speaker moments earlier, is judged with this one, and a reply to it
+        # covers this. A finished sentence stays context: with one mixed stream every speaker is unknown.
+        last, continues = self.last_human_line, None
+        if (last is not None and last[0] == speaker_id and float('inf') not in (last[1], spoken_at) and
+                spoken_at - last[1] <= SAME_TURN_MS and _unfinished(last[3])):
+            continues = last[2]
+        if context and context[-1]['role'] == 'human':
+            context[-1]['same_turn'] = continues is not None
+        return context, continues
+
+    async def speculate(self, record):
+        """The words of a turn that may be about to end (a non-final transcript): run its wake check now.
+        The fast model keeps answers by prompt, so when the final text is the same, its check is answered
+        at once. Decides nothing by itself; only the fast wake check gains from it."""
+        if (getattr(self.wake_router, 'mode', None) != 'fast' or self.wake_closed or self.output_policy is None
+                or record.get('source', 'human') != 'human' or not record.get('text')):
+            return
+        spoken_at = record.get('timestamp_ms')
+        context, _ = self._wake_view(record.get('speaker_id'),
+                                     spoken_at if isinstance(spoken_at, (int, float)) else float('inf'))
+        task = asyncio.create_task(self.wake_router.classify(
+            record['text'], context=context, speaker=record.get('speaker'), speaker_id=record.get('speaker_id')))
+        self.early_checks.add(task)
+        task.add_done_callback(lambda done: (self.early_checks.discard(done), done.cancelled() or done.exception()))
+        self.emit('zoom_wake_early_check', speaker_id=record.get('speaker_id'))
 
     async def _classify_zoom_turn(self, text, context_entered, version, context, speaker, speaker_id,
                                   local=('ignore', None), *, event_id=None, sequence=(0, 0), context_line=None,

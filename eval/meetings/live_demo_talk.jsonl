@@ -1,0 +1,31 @@
+{"at": 0, "speaker": "Zehua", "text": "Hi everyone. We're team Sparkie, and today we want to talk about meetings."}
+{"at": 6, "speaker": "Zehua", "text": "Every working meeting needs a secretary. Not a recorder, but someone who is actually part of the meeting."}
+{"at": 15, "speaker": "Zehua", "text": "So we asked: what would an AI meeting secretary need to do well?"}
+{"at": 40, "speaker": "Zehua", "text": "We think there are three requirements. First, it has to know when to speak."}
+{"at": 47, "speaker": "Zehua", "text": "Second, it has to keep the meeting moving, which means doing work in the background instead of making everyone wait."}
+{"at": 56, "speaker": "Zehua", "text": "And third, it has to stay in sync when the meeting changes its mind."}
+{"at": 70, "speaker": "Zehua", "text": "Let's start with the first one, knowing when to speak. This is harder than it sounds."}
+{"at": 78, "speaker": "Zehua", "text": "A name match is not enough. People talk about an assistant without talking to it."}
+{"at": 87, "speaker": "Zehua", "text": "So our first design choice is semantic turn detection: we wait for a complete thought, not just a pause."}
+{"at": 97, "speaker": "Zehua", "text": "Then a small wake router reads the turn and the recent context and decides whether it was addressed to Sparkie."}
+{"at": 108, "speaker": "Zehua", "text": "And the bar here is really high. Humans are remarkably fast at this. The typical gap between two speakers is around 200 milliseconds."}
+{"at": 116, "speaker": "Zehua", "text": "Honestly, I don't remember who measured that, or across how many languages."}
+{"after_sparkie": {"match": "look", "kind": "offer", "delay": 1.5}, "speaker": "Zehua", "text": "Oh, sure, go ahead."}
+{"at": 135, "speaker": "Zehua", "text": "Okay. So the third piece is fast checks: tiny yes or no questions about each new line, answered in about a tenth of a second."}
+{"at": 146, "speaker": "Zehua", "text": "That's what lets the slow planner decide what to say, while the timing happens at the speed of the room."}
+{"at": 160, "speaker": "Zehua", "text": "Requirement two: keep the meeting moving."}
+{"at": 166, "speaker": "Zehua", "text": "Our design choice is to split the voice from the workers. The voice stays in the conversation while a worker researches, writes or runs code."}
+{"at": 178, "speaker": "Zehua", "text": "A task center tracks every job, and results land on a shared board everyone can see."}
+{"at": 189, "speaker": "Zehua", "text": "In our Zoom trial, the team got its first discussion turn in under a second after starting a worker, instead of waiting about 46 seconds."}
+{"at": 202, "speaker": "Zehua", "text": "And the meeting can change the brief while the work is running, without starting over."}
+{"at": 240, "speaker": "Zehua", "text": "Requirement three: stay in sync when the meeting changes its mind."}
+{"at": 247, "speaker": "Zehua", "text": "Sparkie's scout reads the whole transcript and keeps a list of open needs: who owns them, what was offered, what was decided."}
+{"at": 259, "speaker": "Zehua", "text": "When the scout wants to say something, it writes a typed plan, with conditions that would make it pointless to say."}
+{"at": 270, "speaker": "Zehua", "text": "Fast checks drop the plan the moment one of those conditions comes true, so an old result never reaches the room."}
+{"at": 283, "speaker": "Zehua", "text": "On the Duplex benchmark Sparkie stays silent almost one hundred percent of the time when people are talking to each other."}
+{"at": 296, "speaker": "Zehua", "text": "And on PITCH, seventy nine percent of the messages it placed landed in a window that humans found acceptable."}
+{"at": 308, "speaker": "Zehua", "text": "Okay, so that's the design and the ideas behind Sparkie."}
+{"at": 314, "speaker": "Zehua", "text": "And now, Sparkie, it's your turn. Say hi to everyone, remember to share your screen, and tell us what you found."}
+{"at": 360, "speaker": "Zehua", "text": "All right, thanks, Sparkie. So that's Sparkie. It's still a prototype: setup takes work, and it can still misjudge a turn."}
+{"at": 371, "speaker": "Zehua", "text": "But we think the shape is right: a teammate that knows when to talk, works while you talk, and keeps up. What do you think, Sparkie?"}
+{"at": 400, "speaker": "Zehua", "text": "Thanks, Sparkie. And thank you all for listening."}
