@@ -40,30 +40,7 @@ Sparkie gives each decision that a one-to-one voice model makes in a single step
 can make it well. Models only propose replies and tasks, and code checks each proposal against the latest state of
 the meeting right before it takes effect.
 
-```mermaid
-flowchart LR
-    Z["Zoom<br/>one audio track<br/>per speaker"] --> T["Transcript<br/>line by line,<br/>with names"]
-    T --> W["Wake check<br/>is this line for Sparkie?"]
-    T --> F["Fast watches<br/>yes/no checks on every line"]
-    T --> S["Scout<br/>follows the meeting, plans help"]
-    W -->|addressed| V["Voice<br/>one GPT-Realtime session"]
-    V -->|speaks| Z
-    S -->|speak plans| Q["Speech queue<br/>checked again before speaking"]
-    F -->|drop or release| Q
-    Q -->|ready| V
-    S -->|attaches| F
-    F -->|a yes or a stop| S
-    S -->|starts| K["Workers<br/>Codex or Claude, in parallel"]
-    V -->|delegates| K
-    K -->|results| S
-    K -->|results| V
-    classDef fast fill:#fdebd3,stroke:#b4691f,color:#4a2a08
-    classDef slow fill:#dcefee,stroke:#2f7d78,color:#123c3a
-    classDef watch fill:#ece6f6,stroke:#6b54a3,color:#2b1f47
-    class W,V,Q fast
-    class S,K slow
-    class F watch
-```
+![Sparkie's architecture: per-speaker transcripts feed a wake check, fast watches and a scout; the voice speaks when addressed or when a plan in the speech queue is released; workers run in parallel](docs/assets/architecture.png)
 
 - **Hearing who is speaking.** A small macOS helper built on the Zoom Meeting SDK receives each participant's audio
   as a separate stream, and Sparkie transcribes every stream on its own, so each transcript line carries the
