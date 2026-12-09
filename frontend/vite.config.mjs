@@ -2,7 +2,6 @@ import { defineConfig, loadEnv } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { localApi } from './server.mjs';
 import { multitrackApi } from './multitrack-server.mjs';
-import { rehearsalPages } from './rehearsal-pages.mjs';
 import { Launcher, launcherApi } from './launcher.mjs';
 
 const port = Number(process.env.SPARKIE_WEB_PORT || 5178);
@@ -14,7 +13,7 @@ const workspaceServer = process.env.SPARKIE_WORKSPACE_SERVER || env.SPARKIE_WORK
 const sessions = (globalThis.__sparkieLauncherSessions ??= new Map());
 export default defineConfig({
   // The launcher first: localApi answers every other /api path itself, with a 404.
-  plugins: [launcherApi(port, new Launcher({ workspaceServer, sessions })), localApi(port), multitrackApi(port), rehearsalPages()],
+  plugins: [launcherApi(port, new Launcher({ workspaceServer, sessions })), localApi(port), multitrackApi(port)],
   build: { rollupOptions: { input: ['index.html', 'multitrack.html', 'dashboard.html', 'join.html'] } },
   server: { host: '0.0.0.0', port, strictPort: true, open: false,
     proxy: { '/workspace-api': { target: `http://${workspaceServer}`, ws: true,

@@ -1,5 +1,10 @@
 # Interface contracts
 
+This is the detailed reference for how Sparkie's parts talk to each other: the events, the rules code enforces,
+and the diagnostics each part writes. It grew section by section with the system, so later sections refine earlier
+ones where they overlap. For an overview, start with the [README](../README.md), [running](running.md) and
+[turn-taking](turn-taking.md).
+
 ## Identity and session mode
 
 Browser, local and Zoom sessions share the Sparkie AI meeting-teammate identity. Session instructions distinguish Zoom participation from direct conversation. Simple introductions are answered directly; self-reports use delegate_task(request, artifact_title) with explicit public identity/capability/limitation facts because the worker does not receive the foreground system prompt.
@@ -69,7 +74,7 @@ Interruption review refinements: public response requests acquire the same turn 
 
 Cancelled audio cleanup records the provider content_index and also tracks audio-transcript parts with no PCM delta. Late final transcripts update draft context; identical final/delta replays do not enqueue already supplied text again. Only audio content is truncated; committed mixed-input items are deleted once; cancelled function calls receive one explicit non-executed output without running tools. Local playback progress freezes at cancellation while queued PCM is reclaimed. Simple injected task stubs remain usable: notification obligations are retained in memory when persistence methods are absent, and unsupported delivery confirmations are rejected rather than crashing. These protocol paths are tested offline; provider acceptance and remote playout timing still require live validation.
 
-### Zoom output mute MVP (supersedes automatic replies for all Zoom turns)
+### Zoom output policy and local wake rules
 
 Zoom final-transcript matching also checks explicit sentence starts within an aggregated final segment: after 。！？!? or a period followed by whitespace/end. Only the observed compact greeting helloSparkie/helloSparky (case-insensitive, with the existing exact name boundary) gains a missing space before applying wake.py rules. Commas, mid-sentence name mentions and speculative transliterations do not become wakes. The last explicit addressed wake/cancel in a segment wins; an unaddressed cancel is recognized only at the original segment start. The selected addressed suffix is supplied as the fresh request; preceding discussion remains in the live audio context. This normalization is Zoom-only; shared wake.py and browser/local behavior are unchanged.
 
@@ -143,12 +148,13 @@ Only ZoomMicrophoneMuted (the explicit N signal or a pre-send readiness check) i
 RealtimeAgent accepts an optional wake_router with async start(),
 classify(text, *, context=(), speaker=None, speaker_id=None)
 and close(), plus model for diagnostics. classify returns accept or reject; only
-the agent/output policy can authorize speech. SPARKIE_WAKE_ROUTER=devin selects
-the dedicated tool-free Devin adapter with SPARKIE_WAKE_MODEL (default
-gemini-3-5-flash-minimal). Unset/rules preserves the existing local policy. This
-setting affects Zoom Realtime only and is independent of DEVIN_MODEL for tasks.
+the agent/output policy can authorize speech. SPARKIE_WAKE_ROUTER selects the router: fast (default, two
+yes/no questions to SPARKIE_FAST_MODEL; see Fast checks below), openrouter (one chat call to SPARKIE_WAKE_MODEL,
+default openai/gpt-6-luna), devin (a tool-free Devin process, SPARKIE_WAKE_MODEL default
+gemini-3-5-flash-minimal) or rules (the local policy above). This setting affects Zoom Realtime only and is
+independent of the task backend.
 
-In devin mode this supersedes the historical explicit-name requirement above:
+With a semantic router, this supersedes the explicit-name requirement above:
 the current utterance is judged semantically against the previous eight human /
 assistant entries (oldest first), excluding current itself. Contextual follow-ups,
 corrections and answers to Sparkie's questions can authorize a reply without its
@@ -181,13 +187,12 @@ Diagnostics: zoom_wake_router_config (context_entries limit), zoom_wake_router_r
 zoom_wake_routing (actual context_entries count), zoom_wake_router_failed (error_type, action, latency_ms when
 available), zoom_wake_decision (semantic_router/local_control), and
 zoom_wake_decision_discarded for late returns. Provider response bodies and
-thoughts are not logged. See fast-wake-router-research.md for live-call evidence
-and the remaining user-run Zoom validation.
+thoughts are not logged.
 
 ### Semantic completion before Zoom wake routing
 
-Zoom per-participant sessions default to SPARKIE_TURN_DETECTION=semantic_vad
-(legacy deepgram is explicitly selectable). SemanticTurnEars pairs Deepgram
+With SPARKIE_STT=deepgram, Zoom per-participant sessions default to
+SPARKIE_TURN_DETECTION=semantic_vad (fast and deepgram are selectable; see [turn-taking](turn-taking.md)). SemanticTurnEars pairs Deepgram
 finalized word timestamps with a separate Realtime semantic_vad/medium detector for
 each non-self participant. Both receive the same padded audio timeline. Only an
 aligned complete turn becomes TranscriptEvent; Deepgram speech_final fragments
@@ -204,8 +209,7 @@ idle provider streams after 15s; legacy mode keeps its previous 1.5s policy.
 Alignment uses finalized result coverage or the audio frontier acknowledged by a
 Deepgram Finalize response. A pending boundary times out after 5s. Detector or
 alignment failure uses participant_input_failed and a semantic_turn_unavailable
-coverage gap, without falling back to fragmented wake requests. Actual API
-configuration, usage implications and validation are in semantic-turn-detection.md.
+coverage gap, without falling back to fragmented wake requests.
 
 ### Browser voice artifact board
 
@@ -333,12 +337,11 @@ The total join budget defaults to 600 seconds, configurable through SPARKIE_ZOOM
 
 ## Background scout (shadow and work modes)
 
-The scout was called the dispatcher until 8 December 2026. The name changed because a direct request
-does not wait on it: when Sparkie's voice hands work off, `Scout.handoff` submits it to the task center
+A direct request does not wait on the scout: when Sparkie's voice hands work off, `Scout.handoff` submits it to the task center
 at once, with no model call in between, and then enters it on the item list (or holds that entry until
 the request's transcript line arrives). The scout's model follows the meeting, keeps that list,
-notices needs nobody took on, and offers or starts work for those. Settings and events were renamed
-with it; an old `SPARKIE_DISPATCHER*` setting is still read when its `SPARKIE_SCOUT*` name is not set.
+notices needs nobody took on, and offers or starts work for those. (It was first called the dispatcher; an old
+`SPARKIE_DISPATCHER*` setting is still read when its `SPARKIE_SCOUT*` name is not set.)
 
 `SPARKIE_SCOUT=shadow` runs the background scout beside the current agent. It reads every
 final human transcript line (with the speaker name) and every `assistant_transcript`, numbered in
@@ -408,7 +411,7 @@ cancels the workers and links each one to its item.
 
 ### Junior initiative
 
-`SPARKIE_DISPATCHER_INITIATIVE=junior` makes the work-mode dispatcher act like a fast junior engineer whose
+`SPARKIE_SCOUT_INITIATIVE=junior` makes the work-mode scout act like a fast junior engineer whose
 own judgment has little authority. The model judges the meeting; code enforces the rules below.
 
 - **Item fields.** An item is a `need` (default) or a `claim` (`"kind": "claim"`: a statement of fact the
@@ -436,9 +439,9 @@ own judgment has little authority. The model judges the meeting; code enforces t
 `SPARKIE_FAST_MODEL` (`jev`, the default, `luna`, or `off`) names a model that answers typed yes/no
 questions about new transcript lines: Jev (`typesafe/jev-1.14` on OpenRouter's `/api/alpha/decisions`,
 about 0.1 s) or gpt-6-luna (OpenRouter chat, about 0.8 s). A missing `OPENROUTER_API_KEY` stops Sparkie
-with an error; there is no silent fallback to another model. The slow dispatcher decides what to do; a
+with an error; there is no silent fallback to another model. The slow scout decides what to do; a
 fast check only tells code whether a condition now holds, and code acts. A check can drop, hold, release,
-start or cancel what the dispatcher prepared, never invent speech.
+start or cancel what the scout prepared, never invent speech.
 
 Each check is a *watch*: what Sparkie holds, the eight lines before as already handled, the new lines,
 and a few atomic questions (an answer above 0.5 counts as yes). One check per watch runs at a time;
@@ -452,8 +455,8 @@ the next covers whatever arrived meanwhile.
   right person's yes starts the worker at once; with `ask` the voice first asks that follow-up and the
   answer is appended to the brief). Every request is also dropped once the
   room settles its item. Several requests may wait, one per item; they are checked against new lines
-  instead of waiting for the dispatcher to catch up. If a plan check fails, delivery waits for the
-  dispatcher to be idle, as without fast checks.
+  instead of waiting for the scout to catch up. If a plan check fails, delivery waits for the
+  scout to be idle, as without fast checks.
 - **Reply.** After an offer or follow-up, code records said, the yes or no and its line (`accepted` or
   `declined`), and runs `on_yes`.
 - **Task.** A worker the room accepted is cancelled when the room says it is no longer needed.
@@ -461,8 +464,8 @@ the next covers whatever arrived meanwhile.
   to (judged with Sparkie's recent offers and their answers, so banter such as "stop it" to a person
   does not count); an invitation lifts it. This replaces the two-declines pause.
 
-`SPARKIE_DISPATCHER_CONTEXT` names an optional briefing file (up to 20,000 characters) the work-mode
-dispatcher reads before the meeting; workers are told never to cite it as evidence.
+`SPARKIE_SCOUT_CONTEXT` names an optional briefing file (up to 20,000 characters) the work-mode
+scout reads before the meeting; workers are told never to cite it as evidence.
 
 A scout announcement is checked again before its first playable PCM enters the playback queue,
 including after the preamble hold. If the item is now ineligible or the scout needs to catch up,

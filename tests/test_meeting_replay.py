@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-from evaluation.replay import SCENES, grade, read_trace, run_baseline
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval' / 'replay'))
+from replay import SCENES, grade, read_trace, run_baseline  # noqa: E402
 
 
 SCENARIOS = json.loads(SCENES.read_text(encoding="utf-8"))

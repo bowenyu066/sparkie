@@ -117,7 +117,7 @@ def check(root):
     try:
         subprocess.run([str(binary), "--check"], check=True, timeout=30)
     except subprocess.TimeoutExpired:
-        raise ValueError("SDK initialization timed out. Check macOS Keychain prompts; rebuilding an ad-hoc signed app may require approval again. See docs/zoom-macos.md.") from None
+        raise ValueError("SDK initialization timed out. Check macOS Keychain prompts; rebuilding an ad-hoc signed app may require approval again. See docs/zoom.md.") from None
 
 
 def child_env():

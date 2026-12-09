@@ -26,7 +26,7 @@ def start():
         docker('rm', NAME, stdout=subprocess.DEVNULL)
     check = subprocess.run(['docker', 'image', 'inspect', IMAGE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if check.returncode:
-        raise SystemExit('Prepared image missing; see docs/zoom-sanity.md.')
+        raise SystemExit('Prepared image missing; see docs/zoom-linux.md.')
     config = ROOT / '.runtime/zoom-sanity/live-config.txt'
     config.parent.mkdir(parents=True, exist_ok=True)
     values = {'meeting_number': credentials['meeting_number'], 'token': credentials['token'],
@@ -66,7 +66,7 @@ def main():
             docker('kill', '--signal', 'SIGINT', NAME)
             docker('stop', '-t', '5', NAME, stdout=subprocess.DEVNULL)
         else:
-            parser.error('Linux build and verification steps are in docs/zoom-sanity.md')
+            parser.error('Linux build and verification steps are in docs/zoom-linux.md')
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise SystemExit(str(error)) from None
     except KeyboardInterrupt:

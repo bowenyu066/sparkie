@@ -1,10 +1,10 @@
 # Two-speaker transcription lab
 
-Run bash scripts/web.sh and open http://localhost:5178/multitrack.html. Configure DEEPGRAM_API_KEY in .env. The default model is nova-3, with English selected in the UI.
+Run `bash scripts/web.sh` and open http://localhost:5178/multitrack.html. Configure DEEPGRAM_API_KEY in .env. The default model is nova-3, with English selected in the UI.
 
 Click either microphone to speak as that participant. Clicking the other side switches identities and mutes the previous side; clicking the active side mutes both. Both buttons use one physical microphone, simulating turn-taking rather than simultaneous independent inputs. Names, language and input device are configurable.
 
-This page calls live Deepgram only, without Zoom, Realtime or Devin. Microphone access requires localhost or trusted HTTPS. The main voice page remains a separate test surface.
+This page calls live Deepgram only, without Zoom, the voice model or any worker. Microphone access requires localhost or trusted HTTPS. The main voice page remains a separate test surface.
 
 ## Audio contract
 
