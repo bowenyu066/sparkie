@@ -26,6 +26,10 @@ FAST_TIMEOUT = 3.0     # seconds for one check; Jev answers in about 0.1 s, luna
 THRESHOLD = 0.5        # a statement holds when its probability is at least this
 CONTEXT_LINES = 8      # earlier lines shown before the new ones, so a reply can be read in context
 MAX_QUESTIONS = 8
+# Answers are kept briefly by prompt: an early check on a turn's partial text answers the check on its
+# final text when the two prompts match, and a call in flight is shared, not repeated.
+REMEMBER_SECONDS = 30.0
+REMEMBER_MAX = 64
 # Every question is a clause about the NEW lines, and this names the scope outright: unscoped, Jev let
 # the context leak into its answers (a Python correction's drop_if scored ~0.5 on an unrelated line).
 # On 48 probe cases x3 (2026-12-08) scoping took Jev from 139/144 to 141/144, and the wake cases to 20/20.
@@ -45,9 +49,25 @@ class OpenRouterFastModel:
             raise ValueError('an OpenRouter API key is required')
         self.api_key, self.timeout, self.transport = api_key, timeout, transport
         self.client = None
+        self.remembered = {}  # (state, questions) -> (asked at, task)
 
     async def ask(self, state, questions):
         """Probability, from 0 to 1, that each statement in questions is true of the state."""
+        now = time.monotonic()
+        key = (state, tuple(sorted(questions.items())))
+        entry = self.remembered.get(key)
+        if entry is None or now - entry[0] > REMEMBER_SECONDS:
+            if len(self.remembered) >= REMEMBER_MAX:
+                self.remembered.pop(next(iter(self.remembered)))
+            entry = self.remembered[key] = (now, asyncio.ensure_future(self._ask(state, questions)))
+        try:
+            return dict(await asyncio.shield(entry[1]))
+        except Exception:
+            if self.remembered.get(key) is entry:
+                del self.remembered[key]  # a failed check is asked again next time
+            raise
+
+    async def _ask(self, state, questions):
         if self.client is None:
             import httpx
             self.client = httpx.AsyncClient(transport=self.transport, timeout=self.timeout)
@@ -70,6 +90,7 @@ class OpenRouterFastModel:
         return result
 
     async def close(self):
+        self.remembered.clear()
         client, self.client = self.client, None
         if client is not None:
             await client.aclose()

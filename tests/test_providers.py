@@ -75,6 +75,56 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(partials, ['wrong word', 'Hello', 'Hello world', ''])
         self.assertEqual(final, ['Hello world'])
 
+    async def fast_turn(self, words):
+        """Speech while Deepgram shows words interim, then 0.4 s of silence; Deepgram answers Finalize."""
+        class Socket:
+            def __init__(self): self.queue, self.sent = asyncio.Queue(), []
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): pass
+            async def send(self, payload):
+                if isinstance(payload, bytes):
+                    if not self.sent:
+                        await self.queue.put(json.dumps(message(words.rsplit(' ', 1)[0], final=False, end=False)))
+                    if len(self.sent) == 20:  # the last word arrives during the silence
+                        await self.queue.put(json.dumps(message(words, final=False, end=False)))
+                    self.sent.append('audio')
+                    return
+                kind = json.loads(payload)['type']
+                self.sent.append(kind)
+                if kind == 'Finalize':
+                    await self.queue.put(json.dumps(message(words, end=False)))
+                    await self.queue.put(json.dumps({**message('', start=1, end=False), 'from_finalize': True}))
+                elif kind == 'CloseStream':
+                    await self.queue.put(None)
+            def __aiter__(self): return self
+            async def __anext__(self):
+                event = await self.queue.get()
+                if event is None: raise StopAsyncIteration
+                return event
+        loud = (b'\x00\x10' * 640)
+        async def frames():
+            for n in range(30):  # 20 ms each: 0.2 s of speech, then 0.4 s of silence
+                yield AudioFrame(n, loud if n < 10 else bytes(1280))
+                await asyncio.sleep(0)
+        socket = Socket()
+        ears = DeepgramEars('unused', 'm', connector=lambda *args: socket, finalize_after_ms=300,
+                            provisional_after_ms=150)
+        events = [e async for e in ears.transcribe(frames())]
+        return socket.sent, [(e.text, e.is_final) for e in events if isinstance(e, TranscriptEvent)]
+
+    async def test_a_finished_sentence_ends_its_turn_after_a_short_silence(self):
+        sent, lines = await self.fast_turn('Sparkie, who measured that?')
+        self.assertEqual(sent.count('Finalize'), 1)
+        self.assertEqual(sent.index('Finalize'), 10 + 300 // 20, 'after 300 ms of silence, not before')
+        self.assertEqual(lines, [('Sparkie, who measured', False), ('Sparkie, who measured that?', False),
+                                 ('Sparkie, who measured that?', True)])
+
+    async def test_an_unfinished_sentence_waits_for_the_usual_turn_end(self):
+        sent, lines = await self.fast_turn('Sparkie, can you')
+        self.assertNotIn('Finalize', sent)
+        self.assertEqual(lines, [('Sparkie, can', False), ('Sparkie, can you', False)],
+                         'the partial is offered for early checks only')
+
     async def test_vad_boundaries_precede_final_text_and_ignore_replayed_finals(self):
         class Socket:
             def __init__(self): self.queue = asyncio.Queue()

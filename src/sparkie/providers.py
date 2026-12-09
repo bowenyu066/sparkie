@@ -3,6 +3,7 @@ import asyncio
 import json
 from urllib.parse import urlencode
 
+import numpy as np
 from websockets.asyncio.client import connect
 
 from .contracts import TranscriptEvent, SpeechActivity
@@ -142,18 +143,33 @@ class Utterances:
         return None
 
 
+# Fast turn ends (finalize_after_ms): Deepgram has the words about 0.4 s after speech stops, but its own
+# end-of-speech flag often does not come, and then the turn waited for UtteranceEnd (1 s of silence, about
+# 1.4 s in all). Instead, after a short silence measured here, a turn whose words end a sentence is
+# finalized at once: measured 0.32 s after the speech ended (2026-12-09, one 11 s sentence). Unfinished
+# words keep the usual end, and the voice joins a line split mid-thought with the next one.
+QUIET_PEAK = 500  # a frame whose loudest PCM16 sample is below this is silence
+SENTENCE_END = ('.', '?', '!', '。', '？', '！')
+
+
 class DeepgramEars:
-    """Streaming Deepgram adapter with an injectable connection for tests."""
-    def __init__(self, key, meeting_id, rate=32000, model="nova-3", language="en-US", connector=deepgram_connect, on_ready=None, on_partial=None, speech_events=False):
+    """Streaming Deepgram adapter with an injectable connection for tests.
+
+    provisional_after_ms: after this much silence, the words so far are offered once as a non-final
+    TranscriptEvent, so checks can run on them before the turn ends. finalize_after_ms: see above."""
+    def __init__(self, key, meeting_id, rate=32000, model="nova-3", language="en-US", connector=deepgram_connect, on_ready=None, on_partial=None, speech_events=False,
+                 finalize_after_ms=None, provisional_after_ms=None):
         self.key, self.meeting_id, self.rate = key, meeting_id, rate
         self.model, self.language, self.connector = model, language, connector
         self.on_ready = on_ready
         self.on_partial = on_partial
         self.speech_events = speech_events
+        self.finalize_after_ms, self.provisional_after_ms = finalize_after_ms, provisional_after_ms
 
     async def transcribe(self, frames):
         queue = asyncio.Queue(maxsize=128)
         utterances = Utterances()
+        heard = {'words': ''}  # the words of the turn so far, final and interim
 
         async with self.connector(self.key, self.rate, self.model, self.language) as ws:
             if self.on_ready:
@@ -164,6 +180,8 @@ class DeepgramEars:
             async def send():
                 nonlocal last_sent
                 count = 0
+                sent_ms = quiet_ms = 0.0
+                offered, finalized = '', False  # the words last offered in this silence
                 async for frame in frames:
                     if frame.sample_rate != self.rate or not frame.pcm or len(frame.pcm) % 2:
                         raise ProviderError("Audio must be nonempty PCM16 mono at the configured sample rate")
@@ -171,6 +189,25 @@ class DeepgramEars:
                         await ws.send(frame.pcm)
                         last_sent = asyncio.get_running_loop().time()
                     count += 1
+                    if self.finalize_after_ms is not None or self.provisional_after_ms is not None:
+                        frame_ms = len(frame.pcm) * 500 / self.rate
+                        sent_ms += frame_ms
+                        samples = np.frombuffer(frame.pcm, dtype='<i2').astype(np.int32)
+                        if np.abs(samples).max() < QUIET_PEAK:
+                            quiet_ms += frame_ms
+                        else:
+                            quiet_ms, offered, finalized = 0.0, '', False
+                        words = heard['words']
+                        if (words and words != offered and self.provisional_after_ms is not None
+                                and quiet_ms >= self.provisional_after_ms):
+                            offered = words  # again if the words change: Deepgram's last word often comes late
+                            queue.put_nowait(TranscriptEvent(self.meeting_id, f"dg-partial-{count}",
+                                                             round(sent_ms - quiet_ms), words, is_final=False))
+                        if (words and not finalized and self.finalize_after_ms is not None
+                                and quiet_ms >= self.finalize_after_ms and words.endswith(SENTENCE_END)):
+                            finalized = True
+                            async with send_lock:
+                                await ws.send(json.dumps({"type": "Finalize"}))
                     # Buffered input and websocket sends may both complete inline.
                     if count % 32 == 0:
                         await asyncio.sleep(0)
@@ -213,7 +250,7 @@ class DeepgramEars:
                         timestamp = message.get('timestamp', message.get('start', 0))
                         queue.put_nowait(SpeechActivity('started', round(timestamp * 1000)))
                     text = utterances.feed(message)
-                    if self.on_partial and message.get('type') in ('Results', 'UtteranceEnd'):
+                    if message.get('type') in ('Results', 'UtteranceEnd'):
                         parts = list(utterances.parts)
                         if message.get('type') == 'Results' and not message.get('is_final'):
                             alternatives = message.get('channel', {}).get('alternatives', [])
@@ -221,7 +258,8 @@ class DeepgramEars:
                             if interim:
                                 parts.append(interim)
                         partial = ' '.join(parts)
-                        if partial != previous_partial:
+                        heard['words'] = partial
+                        if self.on_partial and partial != previous_partial:
                             self.on_partial(partial)
                             previous_partial = partial
                     if text:

@@ -14,7 +14,7 @@ Copy .env.example to .env only if no local configuration exists. Exported variab
 | SPARKIE_WAKE_ROUTER / SPARKIE_WAKE_MODEL | Zoom wake routing: openrouter (GPT-6 Luna, needs OPENROUTER_API_KEY), devin or local rules |
 | SPARKIE_SCOUT / SPARKIE_SCOUT_BACKEND / SPARKIE_SCOUT_INITIATIVE | Background scout: off, shadow or work; codex backend; quiet, limited or full |
 | ZOOM_OAUTH_REDIRECT_URI | Launcher's Zoom sign-in return address; see [Zoom authorization](zoom-setup.md) |
-| SPARKIE_TURN_DETECTION | Zoom turn completion: semantic_vad or deepgram |
+| SPARKIE_TURN_DETECTION | Zoom turn completion with SPARKIE_STT=deepgram: semantic_vad, deepgram, or fast (a finished sentence ends after 0.3 s of silence, and the wake check runs early on the words so far) |
 | SPARKIE_ZOOM_MAX_STT_STREAMS | Participant stream bound, including finalization; 1–64 |
 | SPARKIE_WORKSPACE_SERVER | Workspace address; default 127.0.0.1:8790 |
 | SPARKIE_WEB_PORT | Frontend and Zoom share-page port; default 5178 |
