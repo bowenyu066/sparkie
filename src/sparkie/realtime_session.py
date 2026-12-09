@@ -283,21 +283,26 @@ async def run(args):
         from .participant_stt import ParticipantEars
         model = os.getenv('DEEPGRAM_MODEL') or 'nova-3'
         turn_detection = 'deepgram' if tinker else (os.getenv('SPARKIE_TURN_DETECTION') or 'semantic_vad')
-        if turn_detection not in ('semantic_vad', 'deepgram'):
-            raise ValueError('SPARKIE_TURN_DETECTION must be semantic_vad or deepgram')
+        if turn_detection not in ('semantic_vad', 'deepgram', 'fast'):
+            raise ValueError('SPARKIE_TURN_DETECTION must be semantic_vad, deepgram or fast')
         semantic = turn_detection == 'semantic_vad'
+        # fast: a finished sentence ends its turn after 0.3 s of silence, and the words so far are offered
+        # after 0.15 s so the wake check can run on them early (providers.DeepgramEars, agent.speculate).
+        fast = turn_detection == 'fast'
         def participant_ears():
             if semantic:
                 return SemanticTurnEars(os.environ['DEEPGRAM_API_KEY'], os.environ['OPENAI_API_KEY'],
                                         session_id, model=agent.model, stt_model=model,
                                         language=args.language, on_event=emit)
             return DeepgramEars(os.environ['DEEPGRAM_API_KEY'], session_id, rate=32000,
-                                model=model, language=args.language)
+                                model=model, language=args.language,
+                                finalize_after_ms=300 if fast else None, provisional_after_ms=150 if fast else None)
         ears = ParticipantEars(
             participant_ears,
             speaker_name=audio.meeting.speaker_name, is_self=audio.meeting.is_self,
             max_streams=int(os.getenv('SPARKIE_ZOOM_MAX_STT_STREAMS') or '32'), on_event=emit,
-            speech_events=True, continuous_silence=semantic or tinker, idle_seconds=15 if semantic else 1.5,
+            speech_events=True, continuous_silence=semantic or fast or tinker,
+            idle_seconds=15 if semantic or fast else 1.5,
             sound_onsets=tinker)
         ears.on_ready = dg_ready.set  # Router readiness; connections open when a participant speaks.
     queues = [asyncio.Queue(maxsize=150), asyncio.Queue(maxsize=150)]
@@ -335,6 +340,11 @@ async def run(args):
                     handling_transcript = True
                     await agent.participant_speech(record)
                     handling_transcript = False
+                    continue
+                if not record.is_final:
+                    # Words of a turn not yet ended: checked early, never part of the transcript.
+                    if callable(getattr(agent, 'speculate', None)):
+                        await agent.speculate(asdict(record))
                     continue
                 ledger.append(record)
                 emit('transcript', **asdict(record))

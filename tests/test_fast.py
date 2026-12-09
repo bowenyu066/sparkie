@@ -311,6 +311,35 @@ class FastModelTests(unittest.IsolatedAsyncioTestCase):
         await jev.close()
         await luna.close()
 
+    async def test_the_same_question_on_the_same_state_is_asked_once(self):
+        # An early check on a turn's partial text answers the check on its final text when they match.
+        calls, gate = [], asyncio.Event()
+
+        async def reply(request):
+            calls.append(json.loads(request.content)['state'])
+            await gate.wait()
+            return httpx.Response(200, json={'answers': {'a': {'type': 'noul', 'noul': 0.9}}})
+        jev = JevModel('k', transport=httpx.MockTransport(reply))
+        early = asyncio.create_task(jev.ask('Ann: who measured that?', {'a': 'x'}))
+        await asyncio.sleep(0)
+        final = asyncio.create_task(jev.ask('Ann: who measured that?', {'a': 'x'}))  # while the first is in flight
+        other = asyncio.create_task(jev.ask('Ann: who measured it?', {'a': 'x'}))
+        await asyncio.sleep(0.01)
+        gate.set()
+        self.assertEqual(await asyncio.gather(early, final, other), [{'a': 0.9}] * 3)
+        self.assertEqual(calls, ['Ann: who measured that?', 'Ann: who measured it?'])
+        self.assertEqual(await jev.ask('Ann: who measured that?', {'a': 'x'}), {'a': 0.9})
+        self.assertEqual(len(calls), 2, 'answered from the cache')
+        await jev.close()
+
+    async def test_a_failed_check_is_not_remembered(self):
+        replies = [httpx.Response(503), httpx.Response(200, json={'answers': {'a': {'noul': 0.2}}})]
+        jev = JevModel('k', transport=httpx.MockTransport(lambda request: replies.pop(0)))
+        with self.assertRaises(FastModelError):
+            await jev.ask('state', {'a': 'x'})
+        self.assertEqual(await jev.ask('state', {'a': 'x'}), {'a': 0.2})
+        await jev.close()
+
     async def test_failures_have_fixed_codes(self):
         for response, code in ((httpx.Response(402, json={}), 'unauthorized'), (httpx.Response(503), 'http_503'),
                                (httpx.Response(200, json={'answers': {'a': {'noul': 2}}}), 'invalid_result'),

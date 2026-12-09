@@ -327,6 +327,30 @@ class SemanticWakeTests(unittest.IsolatedAsyncioTestCase):
                                  'item_id': item, 'response_id': response,
                                  'transcript' if kind == 'done' else 'delta': text})
 
+    async def test_partial_text_is_checked_early_with_the_prompt_its_final_text_gets(self):
+        # The fast model keeps answers by prompt, so the check on the final text finds this one ready.
+        self.router.mode = 'fast'
+        line = dict(meeting_id='m', source='human', speaker='Ann', speaker_id='zoom:1')
+        await self.agent.human_transcript(dict(line, text='Hey so', event_id='a', is_final=True, timestamp_ms=500))
+        _, future = await self.router.calls.get()
+        await self.settle(future, 'reject')
+        partial = dict(line, text='Sparkie, who measured that?', event_id='p', is_final=False, timestamp_ms=2000)
+        await self.agent.speculate(partial)
+        _, early = await self.router.calls.get()
+        early.set_result('accept')
+        self.assertEqual(self.creates(), 0, 'an early check alone never answers')
+        await self.agent.human_transcript(dict(partial, event_id='f', is_final=True, timestamp_ms=2100))
+        _, future = await self.router.calls.get()
+        self.assertEqual(self.router.inputs[1], self.router.inputs[2])
+        self.assertTrue(self.router.inputs[2]['context'][-1]['same_turn'], '"Hey so" is judged with it')
+        await self.settle(future)
+        self.assertEqual(self.creates(), 1)
+
+    async def test_no_early_check_without_a_fast_wake_check(self):
+        await self.agent.speculate(dict(meeting_id='m', source='human', speaker='Ann', speaker_id='zoom:1',
+                                        text='Sparkie, hi.', event_id='p', is_final=False, timestamp_ms=1))
+        self.assertEqual(self.router.inputs, [])
+
     async def test_followup_sees_assistant_question_and_current_speaker(self):
         await self.assistant_text('Would you like the short or detailed version?')
         await self.assistant_text('Would you like the short or detailed version?')
