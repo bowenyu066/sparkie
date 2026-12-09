@@ -273,9 +273,8 @@ Sparkie started at a hackathon in September 2026 ([original repository](https://
 hackathon's commits are kept in this repository's history. We thank Yifan Kang and Hanhong Zhao for their extensive
 work on that first prototype.
 
-The 6.S978 version was built by Bowen Yu (Zoom bridge, workers, scout, board and launcher, benchmarks), Yeyin Zhu
-(offline replay and checks, Tinker reply backend, result checks, task revisions) and Zehua Wang (proactive
-participation, typed speech plans, fast watches, junior initiative). Claude Opus 5.5 and GPT 6.2 Sol helped write
+The 6.S978 version was built by [Bowen Yu](https://bowenyu066.github.io/) (Zoom bridge, workers, scout, board and launcher, benchmarks), [Yeyin Zhu](https://www.linkedin.com/in/yeyin-zhu-571b072a4/) (offline replay and checks, Tinker reply backend, result checks, task revisions) and [Zehua Wang](https://zehuaw1.github.io/) (proactive
+participation, typed speech plans, fast watches, junior initiative). Claude Opus 5.5, Fable 5.2, GPT 6.2 Astra and GPT 6.2 Sol helped write
 the code.
 
 Released under the [MIT License](LICENSE).
