@@ -1322,7 +1322,11 @@ class Scout:
             questions.update(cue=request.cue, fits=PLAN_FITS)
 
         def act(answers, last):
-            fired = [key for key in answers if key not in ('cue', 'fits') and answers[key] >= DROP_AT]
+            # The line that cues a plan is the moment it was made for, so it cannot also settle it: Jev scored
+            # "settled" 0.58 and 0.60 on the demo's cue line itself (live, 2026-12-09; drop at 0.7).
+            cue_line = bool(request.cue) and not request.cued and holds(answers, 'cue')
+            fired = [key for key in answers if key not in ('cue', 'fits') and answers[key] >= DROP_AT
+                     and not (key == 'settled' and cue_line)]
             if fired:
                 request.dropped = 'settled' if fired[0] == 'settled' else 'drop_if: ' + request.conditions[int(fired[0][4:])]
                 self.emit('fast_plan_dropped', request_id=request.request_id, item_id=request.item_id,
