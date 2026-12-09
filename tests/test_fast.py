@@ -145,6 +145,28 @@ class FastCheckTests(unittest.IsolatedAsyncioTestCase):
         await self.line('Mei', 'Hall A seats are comfy, by the way.')
         self.assertEqual(self.voice.requests[0].check(), 'wait')
 
+    async def test_a_cue_said_mid_sentence_waits_for_the_sentence_to_end(self):
+        # Live 2026-12-09: a breath after "...who measured that or" released the offer, and it ran into the
+        # rest of the sentence and was cut off.
+        self.fast.when('cue', 'measured')
+        for words in ('measured', 'languages'):
+            self.fast.when('fits', words)
+        await self.plan({**OFFER, 'deliver_when': {'cue': 'someone says they do not remember who measured it'}})
+        request = self.voice.requests[0]
+        await self.line('Ann', "But honestly, I don't remember who measured that or")
+        self.assertEqual(request.check(), 'wait', 'the speaker is mid-sentence')
+        await self.line('Ann', 'how many languages.')  # ends it; the cue itself is not in this line
+        self.assertIsNone(request.check())
+
+    async def test_a_cue_heard_mid_sentence_is_not_released_if_the_plan_stops_fitting(self):
+        self.fast.when('cue', 'measured')
+        self.fast.when('fits', 'measured')
+        await self.plan({**OFFER, 'deliver_when': {'cue': 'someone says they do not remember who measured it'}})
+        request = self.voice.requests[0]
+        await self.line('Ann', "I don't remember who measured that, but")
+        await self.line('Ann', 'Bo already looked it up.')
+        self.assertEqual(request.check(), 'wait')
+
     async def test_a_held_plan_waits_for_its_cue_and_lets_the_room_answer_first(self):
         self.fast.when('cue', 'how many seats')
         self.fast.when('fits', 'how many seats')

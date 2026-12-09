@@ -26,6 +26,7 @@ import time
 from typing import Callable
 
 from .fast import Watch, Watcher, holds
+from .providers import SENTENCE_END
 from .items import CLOSED, ItemError, _text
 from .names import alias_note
 
@@ -385,6 +386,7 @@ class SpeechRequest:
     reply: bool = False         # Sparkie's own follow-up in an exchange it started: no gap, not "unprompted"
     watch: object = None
     cued: bool = False
+    cue_heard: bool = False     # the cue came mid-sentence: released when that sentence ends, if it still fits
     dropped: str | None = None  # why a fast check dropped it; the voice learns it at its next check
 
 
@@ -1326,12 +1328,24 @@ class Scout:
                 self.emit('fast_plan_dropped', request_id=request.request_id, item_id=request.item_id,
                           reason=request.dropped, line=last)
                 self.watcher.drop(request.watch)
-            elif request.cue and not request.cued and holds(answers, 'cue') and holds(answers, 'fits'):
+            elif (request.cue and not request.cued and (request.cue_heard or holds(answers, 'cue'))
+                    and holds(answers, 'fits')):
+                if not self._sentence_ended(last):
+                    request.cue_heard = True
+                    return
                 request.cued = True
                 self.emit('fast_plan_cued', request_id=request.request_id, item_id=request.item_id, line=last)
         return Watch(f'plan:{request.request_id}',
                      f'Sparkie plans to say this ({request.kind}) about "{item.get("content", "")}": "{request.message}"',
                      questions, act, checked=upto)
+
+    def _sentence_ended(self, upto):
+        """The newest human line ends a sentence: a cue heard in a breath mid-sentence ("...measured that
+        or") released an offer into the rest of it, which cut it off (live, 2026-12-09)."""
+        for line in reversed(self.transcript.lines[:upto]):
+            if line['kind'] == 'human':
+                return line['text'].rstrip('"\')\u201d ').endswith(SENTENCE_END)
+        return True
 
     def _who(self, item_id):
         """The one person whose answer counts on a need they took on, or None for anyone."""
