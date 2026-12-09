@@ -77,6 +77,16 @@ class WorkspaceServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs['env']['SPARKIE_WORKSPACE_SERVER'], self.manager.server)
             self.assertTrue(kwargs['start_new_session'])
 
+    async def test_services_do_not_pin_the_settings_in_env_file(self):
+        # They outlive edits to .env, so meetings they start must read it afresh (a stale wake router once stuck).
+        (self.root / '.env').write_text('SPARKIE_WAKE_ROUTER=fast\n')
+        with patch.dict('os.environ', {'SPARKIE_WAKE_ROUTER': 'openrouter', 'PATH': '/bin'}), \
+                patch('sparkie.workspace_services.subprocess.Popen', side_effect=self.spawn_service):
+            self.assertTrue(await self.manager.ensure())
+        for _, kwargs in self.commands:
+            self.assertNotIn('SPARKIE_WAKE_ROUTER', kwargs['env'])
+            self.assertEqual(kwargs['env']['PATH'], '/bin')
+
     async def test_simultaneous_launches_start_only_one_pair(self):
         other = WorkspaceServices(self.root, self.manager.server, self.frontend,
                                   self.manager.emit, timeout=3)
