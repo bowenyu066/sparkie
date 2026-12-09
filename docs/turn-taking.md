@@ -3,7 +3,8 @@
 A voice model built for one user replies whenever the user stops talking. In a meeting, Sparkie splits that one
 decision into three: has this speaker finished, is the line meant for Sparkie, and may Sparkie take the floor now.
 This page describes each step as it runs in a Zoom meeting. Browser and local-microphone sessions are direct
-conversations and use the Realtime API's own turn detection instead.
+conversations without a wake check; with the OpenAI voice they use the Realtime API's own turn detection, and with
+the Tinker voice, Deepgram's.
 
 ## 1. Has the speaker finished?
 
@@ -15,7 +16,7 @@ depends on the speech-to-text service.
 | --- | --- |
 | `SPARKIE_STT=openai` (code default) | An OpenAI transcription session per speaker (`gpt-4o-mini-transcribe`); its server VAD ends a turn after 500 ms of silence. |
 | `SPARKIE_STT=deepgram`, `SPARKIE_TURN_DETECTION=fast` (recommended) | Deepgram `nova-3` per speaker. A finished sentence ends the turn after 300 ms of silence, and the words so far are offered after 150 ms so the wake check can start before the turn ends. |
-| `SPARKIE_STT=deepgram`, `SPARKIE_TURN_DETECTION=semantic_vad` | Deepgram words, grouped by a separate Realtime `semantic_vad` detector (medium eagerness) per speaker, which waits for a complete thought. The detectors add Realtime audio usage. If words and boundary cannot be aligned within 5 s, the turn is dropped rather than half-sent. |
+| `SPARKIE_STT=deepgram`, `SPARKIE_TURN_DETECTION=semantic_vad` | Deepgram words, grouped by a separate Realtime `semantic_vad` detector (medium eagerness) per speaker, which waits for a complete thought. The detectors add Realtime audio usage. If words and boundary cannot be aligned within 5 s, transcription stops for the session rather than sending half a turn, and automatic speech is turned off. |
 | `SPARKIE_STT=deepgram`, `SPARKIE_TURN_DETECTION=deepgram` | Deepgram's own endpointing. |
 
 The Tinker voice always uses the Deepgram endpointing path.
@@ -33,14 +34,16 @@ should ask Sparkie later" does not. A name is neither required nor enough.
 | `devin` | An older tool-free Devin process. |
 | `rules` | Local rules only: a sentence that starts with Sparkie's name. `SPARKIE_FAST_MODEL=off` selects this. |
 
-A missing `OPENROUTER_API_KEY` stops Sparkie with an error rather than switching models silently. A check that fails
-during the meeting falls back to the local rules for that line. A reply that is still waiting for a gap is dropped
+Without an `OPENROUTER_API_KEY`, a fast or OpenRouter wake check stops Sparkie at startup rather than switching
+models silently (the scout's watches turn the scout off instead). To run without OpenRouter, set
+`SPARKIE_FAST_MODEL=off` and `SPARKIE_WAKE_ROUTER=rules`. A check that fails during the meeting falls back to the
+local rules for that line. A reply that is still waiting for a gap is dropped
 once two later lines not meant for Sparkie have passed, because by then the conversation has moved on.
 
 ## 3. May Sparkie take the floor now?
 
 Code, not a model, decides when audio may play. Zoom sessions start output-muted, and the voice is asked for a reply
-only after an accepted wake check or a released speak plan. The voice waits until nobody is talking. Remarks the
+only after an accepted wake check, a released speak plan, or a finished task whose result is due. The voice waits until nobody is talking. Remarks the
 scout prepared wait in a speech queue and are checked again right before Sparkie speaks (see
 [interfaces](interfaces.md#fast-checks)).
 

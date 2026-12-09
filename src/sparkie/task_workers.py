@@ -5,7 +5,7 @@ from .codex_worker import DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, CodexTaskWo
 
 
 def _parallel():
-    # No limit by default (owner's choice, 2026-12-02); SPARKIE_TASK_CONCURRENCY sets one if wanted.
+    # No limit by default; SPARKIE_TASK_CONCURRENCY sets one if wanted.
     raw = os.getenv('SPARKIE_TASK_CONCURRENCY')
     if not raw:
         return None
@@ -15,7 +15,7 @@ def _parallel():
 
 
 def configured_task_worker():
-    # Codex by default (owner's choice, 2026-12-08): GPT 6.2 Sol at medium reasoning.
+    # Codex by default: GPT 6.2 Sol at medium reasoning.
     backend = os.getenv('SPARKIE_TASK_BACKEND') or 'codex'
     if backend == 'claude':
         from .claude_worker import DEFAULT_TASK_EFFORT, DEFAULT_TASK_MODEL, ClaudeTaskWorker

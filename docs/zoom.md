@@ -56,13 +56,13 @@ play the meeting twice.
 
 The board reaches the room as Sparkie's video by default (a virtual camera fed from a web view; the real camera is
 never opened), so it stays visible while someone else shares. `SPARKIE_ZOOM_BOARD=share` sends it as a screen share
-instead. A camera that does not start within about 18 s falls back to sharing, which needs screen-recording
-permission.
+instead. A camera that does not start within about 18 s falls back to sharing; if that share cannot use the web view
+directly, it captures the window and then needs macOS Screen Recording permission.
 
 ## Diagnostics
 
 ```bash
-# Joins and receives audio without any model calls
+# Joins ZOOM_MEETING_ID (with ZOOM_MEETING_PASSWORD) and receives audio without any model calls
 uv run --frozen python scripts/zoom-sanity.py start --platform macos
 uv run --frozen python scripts/zoom-sanity.py logs --platform macos
 uv run --frozen python scripts/zoom-sanity.py stop --platform macos
@@ -74,5 +74,6 @@ python3 scripts/zoom_config.py token    # writes a private SDK JWT to .runtime/z
 python3 scripts/zoom_macos_auth.py --sdk /absolute/path/to/extracted-sdk   # add --join for a short join test
 ```
 
-Do not run the receive-only probe alongside a live Sparkie session. Successful authentication or an accepted join
-request does not prove admission or audio readiness; wait for `listening_ready` in the session events.
+Do not run the receive-only probe alongside a live Sparkie session. Its log reports `ZOOM_AUDIO_FRAME_RECEIVED` once
+meeting audio arrives. In a Sparkie session, wait for `listening_ready` in the session events: successful
+authentication or an accepted join request does not prove admission or audio readiness.

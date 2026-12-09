@@ -73,7 +73,7 @@ class WorkspaceStoreTests(unittest.TestCase):
         assert snapshot["state"]["active_artifact_id"] == artifact_id
 
     def test_reset_clears_session_content_but_keeps_the_workspace(self):
-        ws = self.store.resolve_or_create("zoom_uuid", "7271847043")
+        ws = self.store.resolve_or_create("zoom_uuid", "81234567890")
         self.store.append_transcript(ws, utterance(ws, "hi", "Alice"))
         task_id = self.store.create_task(ws, "research x")
         artifact_id = self.store.create_artifact(ws, task_id=task_id)
@@ -82,7 +82,7 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.store.reset(ws)
         snapshot = self.store.snapshot(ws)
         assert snapshot["workspace"]["status"] == "live"
-        assert snapshot["workspace"]["external_id"] == "7271847043"
+        assert snapshot["workspace"]["external_id"] == "81234567890"
         assert snapshot["transcript"] == [] and snapshot["tasks"] == []
         assert snapshot["artifacts"] == []
         assert snapshot["state"]["active_artifact_id"] is None

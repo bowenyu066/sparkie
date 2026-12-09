@@ -46,7 +46,7 @@ WORK_FIELDS = {'spawn_worker': {'action', 'item', 'brief', 'title', 'model', 'ac
                'speak': {'action', 'item', 'message', 'kind', 'affects', 'drop_if', 'deliver_when', 'on_yes'}}
 PLAN_FIELDS = ('drop_if', 'deliver_when', 'on_yes')  # a speak request as a plan the fast checks watch
 SPEECH_KINDS = ('result', 'offer', 'question', 'info', 'correction')
-# How much the scout does unasked (owner's choice, 2026-12-05):
+# How much the scout does unasked:
 #   quiet:   only work the room accepted; speaks only such results and corrections.
 #   limited: (default) also researches a need nobody is handling once it has stayed open a while, and may offer
 #            help now and then; never asks questions or adds facts unprompted.
@@ -89,7 +89,7 @@ DROP_AT = 0.7
 MUTE_SECONDS = 600.0          # how long Sparkie holds back after the room asks it to
 UNPROMPTED = ('offer', 'question', 'info', 'fact_correction')  # what "hold back" silences; results and corrections of itself still go
 ACTIVE_TASK = ('queued', 'running')
-# Models the scout may pick per worker (owner's choice: the scout decides). A worker lists
+# Models the scout may pick per worker (the scout decides). A worker lists
 # its own as model_guide, (name, when to pick it) pairs; these Claude CLI aliases are the fallback.
 CLAUDE_MODEL_GUIDE = (('haiku', 'a quick fact lookup'), ('sonnet', 'ordinary research or a short draft'),
                       ('opus', 'hard multi-step work'), ('fable', 'only the hardest work where quality matters most'))

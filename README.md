@@ -105,8 +105,11 @@ when not addressed 99.7% of the time. With a named track for each speaker, which
 
 ![MP-Bench accuracy and reply latency](docs/assets/mp-bench.png)
 
-Speaker names mattered most on [MP-Bench](https://arxiv.org/abs/2609.13076), where they raised Sparkie's debate
-verdicts from 34% to 81%, against 57% for the best realtime agent in the paper. On
+Speaker names mattered most on [MP-Bench](https://arxiv.org/abs/2609.13076). With a named track for each speaker,
+Sparkie's debate verdicts were acceptable 81% of the time, against 34% in an earlier run before we added names to
+each transcript line and 57% for the best realtime agent in the paper. Without names, on the mixed track, Sparkie
+did worse than the voice model alone, since turning mixed audio into anonymous text loses cues that a model
+listening to the audio can still use. On
 [PITCH](https://arxiv.org/abs/2610.25896), only 13% of Sparkie's prepared messages came before any moment the
 participants had marked as welcome, against 46% on average for language models and 40% for people.
 
@@ -126,7 +129,8 @@ Sparkie is a research prototype, and the tested path is **macOS + Zoom + English
 
 **You need** an Apple Silicon Mac with Xcode, the [Zoom Meeting SDK](docs/zoom.md) for macOS, Python 3.11+ with
 [uv](https://docs.astral.sh/uv/), Node.js 22.12+, and a logged-in [Codex CLI](https://github.com/openai/codex)
-(`codex login`) or Claude Code (`claude auth login`) for the workers and the scout.
+(`codex login`) for the workers and the scout. To use Claude Code instead (`claude auth login`), set
+`SPARKIE_TASK_BACKEND=claude` and `SPARKIE_SCOUT_BACKEND=claude` in `.env`.
 
 ```bash
 git clone https://github.com/bowenyu066/sparkie.git && cd sparkie
@@ -137,8 +141,8 @@ cp -n .env.example .env
 
 **Add keys** to the Git-ignored `.env`: `OPENAI_API_KEY` (voice), `DEEPGRAM_API_KEY` (transcription),
 `OPENROUTER_API_KEY` (wake check and fast watches), `ZOOM_CLIENT_ID` and `ZOOM_CLIENT_SECRET` (a Zoom Meeting SDK
-app), and `ZOOM_MACOS_SDK_PATH`. Every setting is described in [configuration](docs/configuration.md), and
-`uv run --frozen sparkie doctor` checks them without calling any API.
+app), and `ZOOM_MACOS_SDK_PATH`. The main settings are described in [configuration](docs/configuration.md), and
+`uv run --frozen sparkie doctor` checks most of them without calling any API.
 
 **Build the Zoom helper** once, and again when the SDK or `native/zoom-macos` changes:
 
@@ -192,7 +196,8 @@ npm --prefix frontend run build
 ```
 
 The tests check software behavior, not real Zoom audio. `python -m sparkie.scout_replay` replays a recorded or
-scripted meeting through the scout offline ([eval/meetings](eval/meetings/README.md)).
+scripted meeting through the scout without Zoom, calling the scout's model for real
+([eval/meetings](eval/meetings/README.md)).
 
 ## Limits
 

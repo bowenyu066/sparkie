@@ -209,7 +209,11 @@ async def run(args):
         if router_mode == 'fast':
             from .fast import configured_fast_model
             from .wake_router import FastWakeRouter
-            wake_router = FastWakeRouter(configured_fast_model())
+            fast_model = configured_fast_model()
+            if fast_model is None:
+                raise ValueError('SPARKIE_WAKE_ROUTER=fast needs a fast model, but SPARKIE_FAST_MODEL is off: '
+                                 'choose jev or luna, or set SPARKIE_WAKE_ROUTER=rules')
+            wake_router = FastWakeRouter(fast_model)
         elif router_mode == 'openrouter':
             from .wake_router import OpenRouterWakeRouter
             wake_router = OpenRouterWakeRouter(os.getenv('OPENROUTER_API_KEY'),

@@ -76,7 +76,7 @@ class CodexRevisionTests(unittest.IsolatedAsyncioTestCase):
 class ConfigurationTests(unittest.TestCase):
     def test_default_and_explicit_backend_models(self):
         with patch.dict(os.environ, {}, clear=True):
-            # Codex by default (owner's choice, 2026-12-08): GPT 6.2 Sol at medium reasoning.
+            # Codex by default: GPT 6.2 Sol at medium reasoning.
             self.assertIsInstance(configured_task_worker(), CodexTaskWorker)
             self.assertEqual((configured_task_worker().model, configured_task_worker().effort), ('gpt-6.2-sol', 'medium'))
             with patch.dict(os.environ, {'CODEX_MODEL': 'gpt-6.2-astra', 'CODEX_REASONING_EFFORT': 'high'}):

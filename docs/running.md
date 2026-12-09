@@ -17,9 +17,10 @@ The launcher starts the workspace backend (port 8790) and the web frontend (port
 recording permission, in the meeting). **Board** opens that meeting's live board and **Leave** takes Sparkie out.
 Sparkie can be in up to four meetings at once.
 
-Meetings live inside the frontend's node process, so restarting the frontend ends them. A meeting inherits the
-settings the launcher read when it started: after changing `.env`, leave the meeting, restart the launcher and join
-again.
+Meetings live inside the frontend's node process, so restarting the frontend ends them. Each meeting reads `.env`
+when it starts, so a change applies from the next join; the Zoom sign-in settings are read when the launcher starts.
+Variables exported in your shell do not reach meetings started from the launcher, so put settings in `.env`. The
+launcher always joins in English (`en-US`).
 
 ### Command line
 
@@ -29,7 +30,8 @@ Put `ZOOM_MEETING_ID` (a number or an invitation link) and an optional `ZOOM_MEE
 uv run --frozen sparkie zoom --language en-US --seconds 3600
 ```
 
-`scripts/zoom.sh` is a shortcut for the same command. Press **Ctrl+C** to leave. The join budget is 10 minutes
+`bash scripts/zoom.sh` passes its arguments to `sparkie zoom` (which on its own stops after 600 s). Press
+**Ctrl+C** to leave. The join budget is 10 minutes
 (`SPARKIE_ZOOM_JOIN_TIMEOUT_SECONDS`), including the wait for admission, and the meeting duration counts from the
 moment audio is ready. A command-line session reads `.env` each time it starts, and it starts the workspace services
 itself unless `SPARKIE_ZOOM_AUTO_WORKSPACE=0`.
@@ -51,9 +53,11 @@ workers can run at once.
 | `claude` | Claude Code, `CLAUDE_MODEL` (default `sonnet`) at `CLAUDE_EFFORT` (default `medium`) |
 | `devin` | Devin CLI, `DEVIN_MODEL` (default `swe-1-6-fast`) |
 
-Each backend reuses its own CLI login (`codex login`, `claude auth login` or `devin auth login`). People can revise
-or cancel a task by voice. A revised worker stops the commands it started for the old request and continues from
-what it has already found, and only the latest revision may publish a result. Each worker aims to report a usable
+Each backend reuses its own CLI login (`codex login`, `claude auth login` or `devin auth login`). Codex and Claude
+workers run in parallel; Devin runs one task at a time and cannot run the scout's research-only work. People can
+revise or cancel a task by voice. A revised Codex worker stops the commands it started for the old request and
+continues from what it has already found, while a Claude worker receives the revision as a new message in its
+running session. Either way, only the latest revision may publish a result. Each worker aims to report a usable
 first answer within about a minute and keeps working if that answer is only an estimate.
 
 > [!WARNING]
@@ -116,11 +120,13 @@ Deepgram transcription. Set `SPARKIE_FAST_MODEL=off` to run it without an OpenRo
 ## Records and replays
 
 Each Zoom session writes its records under the Git-ignored `output/zoom/<session>/`: `events.jsonl` (every
-decision with timing), `transcript.jsonl`, `items.json` (the scout's list), `tasks.json` and `run.json`. Treat
+decision with timing) and `run.json`, plus `transcript.jsonl`, `tasks.json` and `items.json` (the scout's list)
+once there is something to record. Treat
 them, and the documents workers write, as meeting data.
 
 ```bash
-# Replay a recorded or scripted meeting through the scout offline
+# Replay a recorded or scripted meeting through the scout without Zoom. The scout's model (and in work mode
+# the fast model) is called for real; workers are dry stand-ins unless you pass --worker claude.
 uv run --frozen python -m sparkie.scout_replay eval/meetings/workshop_planning.jsonl --mode work --speed 4
 
 # Turn a recorded session into a timeline the board can play back at
