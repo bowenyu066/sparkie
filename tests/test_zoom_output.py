@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -407,8 +408,8 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
                  and 'Background state' in json.dumps(m)]
         self.assertLess(notes[0], max(i for i, m in enumerate(self.sent) if m['type'] == 'response.create'))
         self.assertEqual(self.events[-1][0], 'zoom_response_requested')
-        self.assertIn(('background_state_supplied', {'unreported_results': 1, 'finished_planner_work': 0,
-                                                     'queued_remarks': 0}), self.events)
+        self.assertIn(('background_state_supplied', {'unreported_results': 1, 'running_work': 0,
+                                                     'finished_planner_work': 0, 'queued_remarks': 0}), self.events)
 
     async def test_the_same_state_is_attached_once_and_again_when_it_changes(self):
         self.completed_job()
@@ -451,6 +452,23 @@ class ZoomOutputTests(unittest.IsolatedAsyncioTestCase):
         job['result'] = 'x' * 5000
         result = self.agent.background_state()['unreported_results'][0]['result']
         self.assertTrue(len(result) < 1600 and result.endswith('[truncated; task_status has the rest]'))
+
+    async def test_a_reply_to_people_knows_the_work_still_running(self):
+        # "You're already checking, right?" was answered "No" while the scout's worker had run for 2:35.
+        self.center.jobs['w1'] = {'task_id': 'w1', 'status': 'running', 'announce': False,
+                                  'created_at': time.time() - 155, 'artifact_title': 'Turn-gap study source',
+                                  'request': 'Find the study that measured the gap between turns.'}
+        self.center.jobs['w0'] = {'task_id': 'w0', 'status': 'queued', 'announce': True, 'request': 'Draft notes'}
+        self.center.jobs['done'] = {'task_id': 'done', 'status': 'completed', 'announce': False, 'result': 'x'}
+        await self.transcript('Sparkie, you are already checking, right?', 'turn')
+        [note] = self.state_notes()
+        running = json.loads(note[note.index('{'):])['running_work']
+        self.assertEqual(running, [
+            {'task_id': 'w1', 'title': 'Turn-gap study source', 'started_by': 'Sparkie on its own',
+             'request': 'Find the study that measured the gap between turns.', 'running_for': 'about 3 min'},
+            {'task_id': 'w0', 'title': None, 'started_by': 'a request to Sparkie', 'request': 'Draft notes',
+             'running_for': None}])
+        self.assertIn('already under way', note)
 
     async def reply_from_state(self, words, p=None, status='completed'):
         """Someone asks; Sparkie replies with words while an unreported result is in its state note. The fast
