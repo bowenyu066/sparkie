@@ -13,6 +13,7 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+from dotenv import dotenv_values
 import httpx
 
 # Keep handles while the parent lives; these detached services intentionally
@@ -80,7 +81,10 @@ class WorkspaceServices:
         if kind == 'frontend' and not (self.root / 'frontend/node_modules/vite/bin/vite.js').is_file():
             raise ServiceStartupError('frontend_dependencies_missing')
         self.emit('workspace_service_starting', service=kind)
-        env = {**os.environ, 'SPARKIE_WEB_PORT': str(self.web_port),
+        # These services outlive edits to .env: leave its keys out, so each meeting they start reads it afresh.
+        pinned = dotenv_values(self.root / '.env')
+        env = {**{key: value for key, value in os.environ.items() if key not in pinned},
+               'SPARKIE_WEB_PORT': str(self.web_port),
                'SPARKIE_WORKSPACE_SERVER': self.server}
         with (self.runtime / f'{kind}.log').open('ab') as log:
             process = subprocess.Popen(command, cwd=self.root, env=env,
