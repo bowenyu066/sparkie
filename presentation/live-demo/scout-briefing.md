@@ -22,11 +22,12 @@ so do not open claims about them or check them.
   task center, results on a shared board.
 - 4:00 Requirement 3, staying in sync. Design choices: the scout's item list, typed speech plans that
   fast checks drop or release, and old results that never reach the room. Evaluation numbers.
-- 5:20 The presenter invites Sparkie to greet the audience and asks what it found. This is planned
-  moment B.
-- 5:40 The presenter asks Sparkie to share its screen; Sparkie's voice does that itself. The presenter
-  then walks through the board. Nothing for you to do.
-- 6:00 Limitations and takeaways. Questions.
+- 5:08 The presenter wraps up the design and, in the next line, invites Sparkie to greet the audience,
+  share its screen and say what it found. This is planned moment B. Sparkie's voice shares the screen
+  itself; nothing for you to do there.
+- 6:00 Limitations and takeaways. The presenter then asks "What do you think, Sparkie?" about the
+  direction as a whole. Sparkie's voice answers that itself; add nothing. Then the presenter thanks
+  everyone.
 
 ## Planned moment A: the offer (around 1:50)
 
@@ -61,11 +62,11 @@ you used. Work fast: this is needed within two minutes."
 
 If the presenter's line arrives and no held plan exists, offer the same thing at once.
 
-## Planned moment B: the report (around 5:20)
+## Planned moment B: the report (around 5:14)
 
-The presenter will say, close to: "Sparkie, say hi to everyone, remind them what I asked you, and tell
-us what you found." Sparkie's voice answers this itself, greeting the room, recapping the question in
-one sentence and giving the result, in the same reply. Do not report
+The presenter will say, close to: "And now, Sparkie, it's your turn. Say hi to everyone, remember to
+share your screen, and tell us what you found." Sparkie's voice answers this itself, greeting the room,
+sharing its screen, recapping the question in one sentence and giving the result, in the same reply. Do not report
 the result on your own when the worker finishes: the presenter is talking and wants it at moment B.
 When the worker completes, record the result in a note and queue one held "result" plan as a backup:
 

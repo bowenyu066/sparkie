@@ -15,10 +15,11 @@ work unasked, it works in the background while the talk goes on, and it answers 
 | | "Oh, sure, go ahead." Then a beat for the room's reaction, and continue. | silent, worker starts on the yes | |
 | 2:40 | R2 background work. Optional callback: "and that is happening right now, while I talk." | silent | background work |
 | 4:00 | R3 staying in sync, eval numbers. | silent | |
-| ~5:20 | "Sparkie, say hi to everyone, remind them what I asked you, and tell us what you found." | greets, recaps the question in one sentence, then the source | fast reply, the work came back |
-| ~5:40 | "Sparkie, can you share your screen, so everyone can see what you've been doing?" | shares its board (silently, or one short line) | the shared workspace |
-| 5:45 | Walk the board in 15 s: "Here's the live transcript of this talk, the lookup it ran while I was talking, and its result." | silent | everything was real |
-| 6:00 | Limitations, takeaways. Optionally "Sparkie, stop sharing" before questions. | silent | |
+| ~5:08 | "Okay, so that's the design and the ideas behind Sparkie." | silent | |
+| ~5:14 | "And now, Sparkie, it's your turn. Say hi to everyone, remember to share your screen, and tell us what you found." | greets, shares its board, then gives the source | fast reply, the work came back, the shared workspace |
+| ~6:00 | "All right, thanks, Sparkie. So that's Sparkie. It's still a prototype: setup takes work, and it can still misjudge a turn." | silent | |
+| ~6:11 | "But we think the shape is right: a teammate that knows when to talk, works while you talk, and keeps up. What do you think, Sparkie?" | a short take on the direction as a whole | it joins the conversation when asked |
+| ~6:40 | "Thanks, Sparkie. And thank you all for listening." | silent | |
 
 Expected answer (so the presenter can tell it is right): Stivers et al. 2009, PNAS, 10 languages;
 the typical gap is about 0 to 200 ms; Japanese fastest (mean about 7 ms), Danish slowest (about 470 ms).
@@ -31,7 +32,7 @@ point being made.
 
 - No offer within ~3 s of the pause: "Sparkie, can you look that up for me?" Then continue. The voice
   will report on its own when done, possibly at the next pause; acknowledge it and move on.
-- No result at 5:20: "Sparkie, are you still on that?" gives the interim; move on.
+- No result at 5:14: "Sparkie, are you still on that?" gives the interim; move on.
 - Sparkie speaks somewhere unplanned: "Sparkie, hold on for now" mutes unprompted speech for 10 minutes.
 
 ## Config (.env on the demo Mac)
@@ -45,7 +46,7 @@ point being made.
 The briefing tells the scout the talk outline, has it pre-queue the offer as a held plan on its first
 call (released by a fast check on the planted line, so no scout call sits between the line and the
 offer), pre-writes the worker brief (started by code on the "yes"), holds the result for moment B, and
-keeps it quiet everywhere else. The one-reply greet-and-report at 5:20 relies on the voice reading
+keeps it quiet everywhere else. The one-reply greet-and-report at 5:14 relies on the voice reading
 background state (branch `voice/background-state`); without it, the scout's held result plan speaks
 right after the greeting instead.
 
@@ -59,6 +60,6 @@ Offline, scout only (no Zoom, no voice; dry worker answers after 60 s):
 
 Check in `output/replay/<run>/events.jsonl`: a `speak` offer queued before line 12 (1:56), a
 `fast_plan_cued` on line 12, the offer spoken within a few seconds, `fast_offer_answered` accepted,
-no other speech until ~5:20. Use `--worker claude` once to see the real lookup and its time.
+no other speech until ~5:14. Use `--worker claude` once to see the real lookup and its time.
 
 Live: join a test Zoom with the config above and read the beats aloud once, end to end.
