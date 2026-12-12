@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtemp, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Launcher, ZoomAccount, launcherApi, parseMeeting } from './launcher.mjs';
+import { Launcher, ZoomAccount, launcherApi, parseMeeting, parseWebMeeting } from './launcher.mjs';
 
 test('meeting numbers and invitation links', () => {
   assert.deepEqual(parseMeeting(' 812 3456-7890 '), { number: '81234567890', passcode: null });
@@ -66,6 +66,22 @@ test('sign-in keeps the tokens privately and asks for a fresh on-behalf token pe
   assert.equal(await zoom.onBehalfToken('81234567890'), null);
 });
 
+test('Google Meet and Feishu links are recognised, and everything else is left to Zoom', () => {
+  assert.deepEqual(parseWebMeeting('https://meet.google.com/abc-defg-hij?authuser=1'),
+    { platform: 'meet', number: 'abc-defg-hij', passcode: null, link: 'https://meet.google.com/abc-defg-hij' });
+  assert.equal(parseWebMeeting(' ABCDEFGHIJ ').number, 'abc-defg-hij');
+  assert.deepEqual(parseWebMeeting('https://vc.feishu.cn/j/123456789'),
+    { platform: 'feishu', number: '123456789', passcode: null, link: 'https://vc.feishu.cn/j/123456789' });
+  assert.deepEqual(parseWebMeeting('vc-sg.larksuite.com/j/123456789?pwd=Ab12'),
+    { platform: 'feishu', number: '123456789', passcode: 'Ab12', link: 'https://vc.larksuite.com/j/123456789' });
+  for (const zoom of ['812 3456 7890', 'https://zoom.us/j/81234567890', 'https://feishu.cn.evil.com/j/123456789', '']) {
+    assert.equal(parseWebMeeting(zoom), null, zoom);
+  }
+  for (const bad of ['https://meet.google.com/landing', 'https://vc.feishu.cn/j/1234', 'https://vc.feishu.cn/']) {
+    assert.throws(() => parseWebMeeting(bad), undefined, bad);
+  }
+});
+
 class FakeChild extends EventEmitter {
   constructor(env) { super(); this.env = env; this.stdout = new PassThrough(); this.killed = []; }
   kill(signal) { this.killed.push(signal); }
@@ -116,6 +132,66 @@ test('a join runs one background session and follows its stages', async () => {
   assert.equal(session.stage, 'ended');
   assert.equal(session.hint, 'The meeting ended.');
   assert.equal(session.passcode, undefined, 'the passcode never goes back to the page');
+});
+
+test('a Google Meet or Feishu link starts a browser session, with no Zoom sign-in involved', async () => {
+  const { instance, children, tokens } = launcher({ token: 'obf' });
+  const view = await instance.start({ meeting: 'https://meet.google.com/abc-defg-hij' });
+  assert.equal(view.platform, 'meet');
+  assert.equal(view.number, 'abc-defg-hij');
+  assert.equal(view.link, undefined);             // the link can carry a passcode: never sent to the page
+  const child = children[0];
+  assert.deepEqual(child.args.slice(0, 4), ['-m', 'sparkie.realtime_session', '--transport', 'meet']);
+  assert.equal(child.args.at(-1), 'output/meet');
+  assert.equal(child.env.SPARKIE_MEETING_LINK, 'https://meet.google.com/abc-defg-hij');
+  assert.equal(child.env.ZOOM_MEETING_ID, process.env.ZOOM_MEETING_ID);   // nothing of Zoom's is set for it
+  assert.deepEqual(tokens, []);
+  await assert.rejects(instance.start({ meeting: 'abc-defg-hij' }), /already in that meeting/);
+
+  child.say({ type: 'zoom_join_progress', native_stage: 'WEB_WAITING_ROOM', meeting_state_name: 'waiting_room', hint: 'admit' });
+  await tick();
+  assert.equal((await instance.list()).sessions[0].stage, 'waiting_room');
+  child.say({ type: 'zoom_join_failed', reason: 'not_admitted', hint: 'Nobody admitted Sparkie.' });
+  child.exit(1);
+  await tick(); await tick();
+  const failed = (await instance.list()).sessions[0];
+  assert.equal(failed.stage, 'failed');
+  assert.equal(failed.error, 'Nobody admitted Sparkie.');
+
+  await instance.start({ meeting: 'https://vc.feishu.cn/j/123456789', passcode: 'p w' });
+  const feishu = children[1];
+  assert.deepEqual(feishu.args.slice(2, 4), ['--transport', 'feishu']);
+  assert.equal(feishu.env.SPARKIE_MEETING_LINK, 'https://vc.feishu.cn/j/123456789?pwd=p+w');
+  // The same digits as a Zoom meeting are a different meeting.
+  await instance.start({ meeting: '123456789' });
+  assert.deepEqual(children[2].args.slice(2, 4), ['--transport', 'zoom']);
+});
+
+test('a browser session that fails shows why, never the step it had reached', async () => {
+  const { instance, children } = launcher();
+  const failure = async (meeting, events, code = 1) => {
+    await instance.start({ meeting });
+    const child = children.at(-1);
+    child.say({ type: 'zoom_join_progress', native_stage: 'WEB_WAITING_ROOM', meeting_state_name: 'waiting_room',
+      hint: 'Ask someone in the meeting to admit Sparkie.' });
+    for (const event of events) child.say(event);
+    child.exit(code);
+    await tick(); await tick();
+    const session = (await instance.list()).sessions.find(s => s.number === meeting);
+    assert.equal(session.stage, 'failed');
+    return session.error;
+  };
+  // The helper or its browser died without a reason. An older session sends the step's hint with it.
+  assert.match(await failure('aaa-bbbb-ccc', [{ type: 'zoom_join_failed', reason: 'receiver_exited_during_join',
+    hint: 'Ask someone in the meeting to admit Sparkie.' }]), /browser stopped before Sparkie got in/);
+  // The bridge closed before the session could tell: no reason it knows and no hint of its own.
+  assert.equal(await failure('ddd-eeee-fff', [{ type: 'zoom_join_failed', reason: 'unclassified' }]),
+    'Sparkie stopped. See the session log in output/meet.');
+  assert.equal(await failure('ggg-hhhh-iii', []), 'Sparkie stopped. See the session log in output/meet.');
+  // The signed-in profile is busy: the session's own hint is the reason shown.
+  const busy = 'Only one meeting at a time can use the signed-in account.';
+  assert.equal(await failure('jjj-kkkk-lll', [{ type: 'zoom_join_failed', reason: 'profile_in_use', hint: busy },
+    { type: 'session_failed', reason: 'profile_in_use', hint: busy }]), busy);
 });
 
 test('a typed passcode wins and a failed join says why', async () => {
@@ -298,4 +374,96 @@ test('the launcher routes come before the other /api handlers and only answer th
   const started = await call({ ...post, origin: 'http://localhost:5178' });
   assert.equal(started.code, 200);
   assert.equal(JSON.parse(started.text).number, '81234567890');
+});
+
+test('Tencent invitations preserve opaque IDs and keep passcodes out of the canonical URL', () => {
+  assert.deepEqual(parseWebMeeting('meeting.tencent.com/dw/Ab_c12?pwd=a%2Bb&from=test'),
+    { platform: 'tencent', number: 'Ab_c12', link: 'https://meeting.tencent.com/dw/Ab_c12', passcode: 'a+b' });
+  assert.equal(parseWebMeeting('https://meeting.tencent.com.example.org/dw/Ab_c12'), null);
+  assert.throws(() => parseWebMeeting('https://meeting.tencent.com/download'));
+  assert.equal(parseWebMeeting('https://vc.feishu.cn/w/123456789?lang=en-US').number, '123456789');
+});
+
+test('managed Meet shows callback failure without asking the user to sign in', async () => {
+  const { instance, children } = launcher();
+  await instance.start({ meeting: 'https://meet.google.com/abc-defg-hij' });
+  children[0].say({ type: 'zoom_join_progress', native_stage: 'ATTENDEE_WAITING', meeting_state_name: 'connecting' });
+  await tick();
+  assert.equal((await instance.list()).sessions[0].stage, 'joining');
+  children[0].say({ type: 'session_failed', reason: 'attendee_audio_timeout' });
+  await tick();
+  children[0].exit(1);
+  await tick(); await tick();
+  assert.match((await instance.list()).sessions[0].error, /callback/);
+  assert.equal(children.length, 1);
+});
+
+test('native paste, retry and password privacy', async () => {
+  const { instance, children } = launcher();
+  const first = await instance.start({meeting: 'Join Zoom Meeting\nhttps://us02web.zoom.us/j/81234567890?pwd=Hidden.1\nPasscode: fallback'});
+  assert.equal(children[0].env.ZOOM_MEETING_PASSWORD, 'Hidden.1');
+  assert.ok(!JSON.stringify(first).includes('Hidden'));
+  await assert.rejects(instance.retry(first.id), /Refresh/);
+  children[0].exit(1);
+  await tick(); await tick();
+  const next = await instance.retry(first.id);
+  assert.notEqual(first.id, next.id);
+  assert.equal(children[1].env.ZOOM_MEETING_PASSWORD, 'Hidden.1');
+  assert.equal((await instance.start({meeting:'Video call link: https://meet.google.com/abc-defg-hij\nOr dial by phone'})).platform, 'meet');
+  await assert.rejects(instance.start({meeting:'https://meet.google.com/abc-defg-hij\nhttps://zoom.us/j/123456789'}), /multiple/);
+});
+
+test('hosted Zoom and Meet share one slot and require the owner credential', async t => {
+  const { meetingHost } = await import('./meeting-host.mjs');
+  const { instance, children, tokens } = launcher({token:'local-obf'});
+  instance.privateHost = true;
+  instance.backends = {zoom:'attendee',meet:'attendee'};
+  const secret = 'x'.repeat(40);
+  const origin = 'https://meetings.example';
+  const server = meetingHost({origin,secret,launcher:instance});
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => server.close());
+  const { request } = await import('node:http');
+  const api = (path, data, key = secret, from = origin) => new Promise((resolve,reject) => {
+    const req = request({hostname:'127.0.0.1',port:server.address().port,path:'/api/zoom/'+path,
+      method:data ? 'POST':'GET',headers:{Host:'meetings.example', Origin:from, Authorization:'Bearer '+key, 'Content-Type':'application/json'}},
+    res => { let text = ''; res.on('data', chunk => text += chunk); res.on('end', () => resolve([res.statusCode,text])); });
+    req.on('error', reject); req.end(data ? JSON.stringify(data) : undefined);
+  });
+  assert.equal((await api('sessions',null,'invalid'))[0],401);
+  assert.equal((await api('login'))[0],404);
+  assert.equal((await api('sessions',{},secret,'https://outside.example'))[0],403);
+  assert.equal((await api('sessions',{meeting:'https://vc.feishu.cn/j/123456789'}))[0],400);
+  const [status,text] = await api('sessions',{meeting:'Zoom 会议\n会议号：812 3456 7890\n密码：Secret'});
+  assert.equal(status,200);
+  assert.ok(!text.includes('Secret'));
+  assert.deepEqual(tokens,[]);
+  assert.equal(children[0].env.ZOOM_MEETING_PASSWORD,'Secret');
+  assert.equal(children[0].env.SPARKIE_ZOOM_BACKEND,'attendee');
+  assert.equal(children[0].env.SPARKIE_TASK_BACKEND,'off');
+  assert.equal((await api('sessions',{meeting:'abc-defg-hij'}))[0],400);
+  assert.equal((await api('stop',{id:JSON.parse(text).id}))[0],200);
+  children[0].exit(0);
+  await tick(); await tick();
+  assert.equal((await api('sessions',{meeting:'abc-defg-hij'}))[0],200);
+  assert.equal(children[1].env.SPARKIE_MEET_BACKEND,'attendee');
+});
+
+test('private Mac host reuses operator identity, keeps tools off and limits meetings', async () => {
+  const {instance, children, tokens} = launcher({token:'host'});
+  instance.privateHost = true;
+  await assert.rejects(instance.start({meeting:'81234567890'}), /managed bots only/);
+  instance.macHost = true;
+  assert.equal((await instance.list()).account.configured, false);
+  await instance.start({meeting:'81234567890'});
+  assert.deepEqual(tokens, ['81234567890']);
+  assert.equal(children[0].env.SPARKIE_TASK_BACKEND, 'off');
+  assert.equal(children[0].env.SPARKIE_ZOOM_BOARD, 'off');
+  assert.equal(children[0].env.SPARKIE_ZOOM_BACKEND, 'native');
+  await assert.rejects(instance.start({meeting:'abc-defg-hij'}), /busy/);
+  children[0].exit(0);
+  await tick(); await tick();
+  await instance.start({meeting:'abc-defg-hij'});
+  assert.equal(children[1].env.SPARKIE_MEET_BACKEND,'browser');
+  children[1].exit(0);
 });

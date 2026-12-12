@@ -541,6 +541,9 @@ class RealtimeAgent:
         self.answered_context = {}     # sequence of an answered turn -> transcript lines in context at that moment
         self.fragment_of = {}          # sequence of a merged or covered piece of a split request -> its first piece
         self.participant_input = bool(getattr(audio, 'participant_transcription', False))
+        if hasattr(audio, 'muted_reply'):
+            # A reply cut by a mute goes through this session, so its record ends where the audio did.
+            audio.muted_reply = self.microphone_muted
         self.participant_speakers = set()
         self.speaking_item = None
         self.cancelled = set()
@@ -1380,6 +1383,15 @@ class RealtimeAgent:
     async def interrupt(self, cancel=True):
         async with self.turn_lock:
             await self._interrupt(cancel=cancel)
+
+    async def microphone_muted(self):
+        """Someone muted Sparkie while it was speaking (browser meetings; realtime_zoom_audio.pump).
+        That is a stop like the interrupt control: the reply ends at what was played, and neither
+        its rest nor a waiting result is said until someone asks Sparkie again."""
+        async with self.turn_lock:
+            await self._interrupt(pause_notifications=True, reason='microphone_muted', invalidate_pending_wake=True)
+            if self.output_policy is not None:
+                self.awaiting_turn = self.user_speaking or self.external_turn is not None
 
     async def _interrupt(self, cancel=True, *, pause_notifications=None, reason='interrupted',
                          invalidate_pending_wake=False):

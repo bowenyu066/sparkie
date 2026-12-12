@@ -32,6 +32,11 @@ from .screen_share import ScreenShare
 
 
 SHADOW_EVENT_PREFIXES = ('scout_', 'item_')
+# Meetings Sparkie joins as a participant: Zoom through the native receiver, the others through a
+# browser page (web_audio.py). They share one bridge, so the session treats them alike.
+WEB_TRANSPORTS = ('meet', 'feishu', 'tencent')
+MEETING_TRANSPORTS = ('zoom',) + WEB_TRANSPORTS
+MEETING_NAMES = {'zoom': 'Zoom', 'meet': 'Google Meet', 'feishu': 'Feishu', 'tencent': 'Tencent Meeting'}
 SHUTDOWN_BUDGET_SECONDS = 7.0
 
 
@@ -110,6 +115,30 @@ async def run(args):
     if missing:
         print(json.dumps({'type': 'configuration_error', 'missing': missing}), flush=True)
         return 1
+    web_link = None
+    managed_audio = None
+    transport = getattr(args, 'transport', 'local')
+    try:
+        managed_link = None
+        if transport in WEB_TRANSPORTS:
+            from .web_meeting.links import parse_web_meeting
+            web_link = parse_web_meeting(getattr(args, 'meeting', None) or os.getenv('SPARKIE_MEETING_LINK'),
+                                         platform=transport)
+            if transport == 'meet':
+                from .attendee_audio import meet_backend
+                if meet_backend() == 'attendee':
+                    managed_link = web_link
+        elif transport == 'zoom':
+            from .attendee_audio import zoom_backend, zoom_link
+            if zoom_backend() == 'attendee':
+                managed_link = zoom_link(os.getenv('ZOOM_MEETING_ID'), os.getenv('ZOOM_MEETING_PASSWORD'))
+        if managed_link:
+            from .attendee_audio import AttendeeAudio
+            managed_audio = AttendeeAudio(managed_link, max_seconds=args.seconds,
+                                          on_event=lambda *a, **kw: emit(*a, **kw))
+    except ValueError as exc:
+        print(json.dumps({'type': 'configuration_error', 'invalid': str(exc)}), flush=True)
+        return 1
     session_id = time.strftime('%Y%m%dT%H%M%S') + '-' + uuid4().hex[:8]
     directory = args.output / session_id
     ledger = TranscriptLedger(directory)
@@ -123,6 +152,7 @@ async def run(args):
     screen = []  # the ScreenShare behind the voice tools, once the board is out
     share_state = ['stopped']  # the native helper's latest share state
     transport_name = getattr(args, 'transport', 'local')
+    in_meeting = transport_name in MEETING_TRANSPORTS
     def emit(kind, **fields):
         if kind == 'realtime_audio_started' and agent and agent.last_speech_end is not None and audio.audio_origin is not None:
             fields['latency_ms'] = round((fields['dac_time'] - audio.audio_origin) * 1000 - agent.last_speech_end)
@@ -177,7 +207,9 @@ async def run(args):
         if not kind.startswith(SHADOW_EVENT_PREFIXES):
             console.publish(line)
     browser_transport = transport_name == 'browser'
-    if transport_name == 'zoom':
+    if managed_audio is not None:
+        audio = managed_audio
+    elif transport_name == 'zoom':
         from .realtime_zoom_audio import RealtimeZoomAudio
         from .zoom_audio import ZoomAudioMeeting, ZoomMacAudioMeeting
         from .zoom_config import selected_platform
@@ -189,6 +221,11 @@ async def run(args):
         else:
             meeting = ZoomAudioMeeting(runtime, max_seconds=args.seconds)
         audio = RealtimeZoomAudio(meeting, on_event=emit)
+    elif web_link is not None:
+        from .realtime_zoom_audio import RealtimeZoomAudio
+        from .web_audio import WebAudioMeeting
+        meeting = WebAudioMeeting(Path('.runtime/web-realtime') / session_id, web_link, max_seconds=args.seconds)
+        audio = RealtimeZoomAudio(meeting, on_event=emit)
     elif browser_transport:
         audio = BrowserAudio(max_seconds=args.seconds, on_event=emit)
     else:
@@ -198,7 +235,7 @@ async def run(args):
     center = TaskCenter(ledger, worker, emit)
     output_policy = None
     wake_router = None
-    if transport_name == 'zoom':
+    if in_meeting:
         from .zoom_output import ZoomOutputPolicy
         # EventOutput is initialized below before any asynchronous session work.
         output_policy = ZoomOutputPolicy(audio, lambda *a, **k: None)
@@ -453,7 +490,7 @@ async def run(args):
         emit('zoom_wake_router_config', **wake_router_config(
             wake_router, agent.wake_context.maxlen if wake_router else 0))
     try:
-        if (transport_name == 'zoom' and hasattr(getattr(audio, 'meeting', None), 'share_screen')
+        if (in_meeting and hasattr(getattr(audio, 'meeting', None), 'share_screen')
                 and os.getenv('SPARKIE_ZOOM_AUTO_WORKSPACE', '1') != '0'):
             services = WorkspaceServices(Path(__file__).resolve().parents[2], workspace.server,
                                          os.getenv('SPARKIE_WEB_PORT') or '5178', emit)
@@ -471,11 +508,14 @@ async def run(args):
                 external = parse_meeting(external)[0]  # a link and a typed number open the same workspace
             except ValueError:
                 external = session_id  # never keep an unparsed link, which may carry a passcode
-        kind = {'zoom': 'zoom_uuid', 'local': 'local_mic'}.get(transport_name, 'browser')
+        if web_link is not None:
+            external = web_link.code
+        kind = {'zoom': 'zoom_uuid', 'local': 'local_mic', 'desktop': 'desktop_audio', 'meet': 'meet_code',
+                'feishu': 'feishu_meeting', 'tencent': 'tencent_meeting'}.get(transport_name, 'browser')
         # A reused meeting number reopens the same workspace; reset gives each
         # join a fresh canvas instead of appending to the previous session.
         if await workspace.open(kind, external or session_id, reset=True,
-                                title=f'Zoom {external}' if transport_name == 'zoom' else f'{transport_name} session'):
+                                title=f'{MEETING_NAMES[transport_name]} {external}' if in_meeting else f'{transport_name} session'):
             # A cancel pressed in the workspace UI lands here as a broadcast.
             workspace.on_message = lambda message: (
                 center.cancel(message['task_id'])
@@ -536,7 +576,7 @@ async def run(args):
         # Share the workspace present view as the agent's screen once the bridge
         # is connected; share failures degrade to events, never session failures.
         meeting_obj = getattr(audio, 'meeting', None)
-        if transport_name == 'zoom' and hasattr(meeting_obj, 'share_screen'):
+        if in_meeting and hasattr(meeting_obj, 'share_screen'):
             if sharing_prepared:
                 shown = await share_workspace(meeting_obj, workspace, emit)
                 if shown == 'camera':
@@ -646,7 +686,8 @@ async def run(args):
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser()
-    parser.add_argument('--transport', choices=['local', 'browser', 'zoom'], default='local')
+    parser.add_argument('--transport', choices=['local', 'browser', *MEETING_TRANSPORTS], default='local')
+    parser.add_argument('--meeting', help='Google Meet, Tencent Meeting or Feishu/Lark link (or SPARKIE_MEETING_LINK)')
     parser.add_argument('--language', choices=['en-US', 'en', 'zh-CN'], default='en-US')
     parser.add_argument('--seconds', type=int, default=120)
     parser.add_argument('--echo-mode', choices=['speaker', 'headphones'], default='speaker')

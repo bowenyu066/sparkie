@@ -76,12 +76,25 @@ def doctor():
     if _needs_openrouter():
         check("OPENROUTER_API_KEY", os.getenv("OPENROUTER_API_KEY"),
               "add it to .env, or set SPARKIE_FAST_MODEL=off for the slower checks without it")
-    for key in ("ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET"):
+    from .attendee_audio import meet_backend, zoom_backend
+    try:
+        managed_zoom = zoom_backend() == 'attendee'
+        managed_meet = meet_backend() == 'attendee'
+    except ValueError as exc:
+        print(str(exc))
+        return 1
+    if managed_zoom or managed_meet:
+        check('ATTENDEE_API_KEY', os.getenv('ATTENDEE_API_KEY'), 'configure the meeting bot project')
+        check('SPARKIE_ATTENDEE_CALLBACK', os.getenv('SPARKIE_ATTENDEE_CALLBACK', '').startswith('wss://'),
+              'configure the public WSS callback')
+    for key in (() if managed_zoom else ("ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET")):
         check(key, os.getenv(key), "the Meeting SDK app's Client ID and Secret (docs/zoom.md)")
     if provider == "tinker":
         check("MACOS_TTS", macos_tts_available(), "Tinker voices need macOS speech synthesis")
     sdk = sdk_path(target)
-    if target == "macos":
+    if managed_zoom:
+        print("Zoom uses the managed meeting service.")
+    elif target == "macos":
         named = os.getenv("ZOOM_MACOS_SDK_PATH") or os.getenv("ZOOM_SDK_PATH")
         check("ZOOM_SDK_FILES", sdk_present(target, sdk),
               "set ZOOM_MACOS_SDK_PATH in .env to the unzipped SDK folder that contains ZoomSDK/ZoomSDK.framework"
@@ -101,6 +114,8 @@ def doctor():
     check("NODE_22_12", version is not None and version >= (22, 12), "install Node.js 22.12 or newer")
     check("FRONTEND_INSTALLED", _frontend_installed(), "npm --prefix frontend ci")
     for backend in _backends():
+        if backend == "off":
+            continue
         if not shutil.which(backend):
             check(f"{backend.upper()}_CLI", False, f"install the {backend} CLI (README, step 1)")
         elif backend in LOGIN_STATUS:
@@ -108,15 +123,27 @@ def doctor():
                   LOGIN_COMMAND[backend])
         else:
             check(f"{backend.upper()}_CLI", True)
-    print(f"Zoom platform: {target}; host architecture: {platform.machine()}; the SDK must match it.")
+    # Web meetings join through a browser page; not needed for Zoom, so never a failure here.
+    from .web_audio import browser_ready
+    ready, fix = browser_ready()
+    print(f"{'OK     ' if ready else 'OPTIONAL'} WEB_MEETING_BROWSER" + ("" if ready else f"  -> {fix}"))
+    if not managed_zoom:
+        print(f"Zoom platform: {target}; host architecture: {platform.machine()}; the SDK must match it.")
     print("Local checks only: keys are not tried, and nothing joins Zoom.")
     return 0 if all(checks.values()) else 1
 
 
-async def app():
+async def app(*, services_only=False):
     """The launcher: the workspace server and web front end (reused when already running), then
     join.html in the default browser, where a meeting number or link sends Sparkie in."""
     import webbrowser
+    if not services_only and platform.system() == "Darwin":
+        bundle = Path.home() / "Applications/Sparkie.app"
+        if (bundle / "Contents/MacOS/Sparkie").is_file():
+            import plistlib
+            info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+            if info.get("LocalRoot") == str(ROOT) and info.get("CFBundleIdentifier") == "app.sparkie.meetings":
+                return subprocess.run(["/usr/bin/open", str(bundle)]).returncode
     from .workspace_services import WorkspaceServices
 
     port = os.getenv("SPARKIE_WEB_PORT") or "5178"
@@ -129,7 +156,8 @@ async def app():
         return 1
     url = f"http://localhost:{port}/join.html"
     print(f"Sparkie launcher: {url}")
-    webbrowser.open(url)
+    if not services_only:
+        webbrowser.open(url)
     return 0
 
 
@@ -139,18 +167,39 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Check local configuration without calling APIs")
     sub.add_parser("devices", help="List microphone and speaker devices without recording")
-    for name, seconds in (("local", 120), ("zoom", 600)):
+    for name, seconds in (("local", 120), ("zoom", 600), ("desktop", 600)):
         voice = sub.add_parser(name, help=f"Start a {name} Realtime voice session")
         voice.add_argument("--language", choices=["en-US", "en", "zh-CN"],
                            default=os.getenv("DEEPGRAM_LANGUAGE") or "en-US")
         voice.add_argument("--seconds", type=int, default=seconds)
         voice.add_argument("--output", type=Path, default=Path("output") / name)
         voice.set_defaults(transport=name)
+        if name == "zoom":
+            voice.add_argument("--bot-check", action="store_true", help="check managed Zoom audio without AI")
+        if name == "desktop":
+            voice.add_argument("--check", action="store_true",
+                               help="check both virtual devices for three seconds without models or recording")
         if name == "local":
             voice.add_argument("--input-device", default=os.getenv("SPARKIE_INPUT_DEVICE"))
             voice.add_argument("--output-device", default=os.getenv("SPARKIE_OUTPUT_DEVICE"))
             voice.add_argument("--echo-mode", choices=["speaker", "headphones"], default="speaker")
-    sub.add_parser("app", help="Start the local services and open the page that sends Sparkie into a meeting")
+    for name, title in (("meet", "Google Meet"), ("feishu", "Feishu or Lark"), ("tencent", "Tencent Meeting")):
+        web = sub.add_parser(name, help=f"Join a {title} meeting")
+        web.add_argument("meeting", nargs="?", default=os.getenv("SPARKIE_MEETING_LINK"),
+                         help=f"the {title} meeting link" + (" or code (abc-defg-hij)" if name == "meet" else " or nine-digit ID" if name == "feishu" else ""))
+        web.add_argument("--language", choices=["en-US", "en", "zh-CN"],
+                         default=os.getenv("DEEPGRAM_LANGUAGE") or "en-US")
+        web.add_argument("--seconds", type=int, default=600)
+        web.add_argument("--output", type=Path, default=Path("output") / name)
+        mode = web.add_mutually_exclusive_group()
+        if name in ("meet", "feishu"):
+            mode.add_argument("--bot-check", action="store_true",
+                              help="join and leave using Attendee audio (Meet) or official bot events (Feishu), without AI")
+        mode.add_argument("--sign-in", action="store_true",
+                         help="open a dedicated browser window to sign Sparkie in to an account, for meetings that turn guests away")
+        web.set_defaults(transport=name)
+    launcher = sub.add_parser("app", help="Start Sparkie meeting services")
+    launcher.add_argument("--services-only", action="store_true", help="start services without opening a browser")
     workspace = sub.add_parser("workspace", help="Serve meeting workspaces over HTTP and WebSocket")
     workspace.add_argument("--host", default="127.0.0.1")
     workspace.add_argument("--port", type=int, default=8790)
@@ -164,9 +213,24 @@ def main():
     if args.command == "devices":
         from .local_audio import list_devices
         raise SystemExit(list_devices())
+    if args.command == "desktop":
+        from . import desktop_audio
+        print(f"Meeting app speaker = {desktop_audio.SPEAKER}, microphone = {desktop_audio.MICROPHONE}")
+        try:
+            args.input_device, args.output_device = desktop_audio.select_devices()
+            args.echo_mode = "headphones"
+            if args.check:
+                raise SystemExit(asyncio.run(desktop_audio.check(args.input_device, args.output_device)))
+        except (ProviderError, TimeoutError) as exc:
+            parser.exit(1, (str(exc) or "Desktop audio check timed out") + "\n")
     if args.command == "app":
-        raise SystemExit(asyncio.run(app()))
-    if args.command == "workspace":
+        raise SystemExit(asyncio.run(app(services_only=args.services_only)))
+    if getattr(args, "sign_in", False):
+        from .web_audio import sign_in
+        raise SystemExit(sign_in(args.command))
+    if getattr(args, "bot_check", False):
+        from .bot_check import check as command
+    elif args.command == "workspace":
         from .workspace_server import workspace_session as command
     else:
         if not 1 <= args.seconds <= 3600:

@@ -34,7 +34,7 @@ RECORDING_HINTS = {
     'RECORDING_WAITING_FOR_HOST': 'Sparkie is in the meeting and will ask for recording permission as soon as the host or a co-host is there.',
     'RECORDING_REQUESTED': 'Ask the host to allow Sparkie to record. Zoom shows them a request.',
     'RECORDING_REQUEST_FAILED': 'Zoom did not send the recording request to the host; Sparkie tries again shortly.',
-    'RECORDING_DENIED': 'The host declined recording, so Sparkie cannot hear the meeting. A new host is asked again.',
+    'RECORDING_DENIED': 'The host declined recording, so Sparkie cannot hear the meeting. Sparkie will leave.',
 }
 
 
@@ -78,6 +78,8 @@ class NativeJoinProgress:
             # macOS ZoomSDKRequestLocalRecordingStatus: 0 granted, 1 denied, 2 timed out (asked again).
             self.stage, self.result = {0: 'RECORDING_GRANTED', 1: 'RECORDING_DENIED'}.get(
                 int(match[1]), 'RECORDING_REQUESTED'), None
+            if self.stage == 'RECORDING_DENIED':
+                self.failure = 'recording_denied'
             return True
         match = re.fullmatch(rb'AUTO_JOIN_VOIP result=(-?[0-9]{1,5}) enabled=[01]', line)
         if match:

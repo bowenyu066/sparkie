@@ -188,6 +188,15 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fields['reason'], reason)
                 self.assertIn(hint, fields['hint'])
 
+    async def test_declining_recording_ends_join(self):
+        self.write(['JOIN_REQUEST result=0', 'MEETING_STATUS state=3 error=101 reason=0',
+                    'RECORDING_REQUEST_STATUS status=1'])
+        with self.assertRaises(ZoomJoinError) as caught:
+            await self.meeting.join()
+        fields = failure_details(caught.exception)
+        self.assertEqual(fields['reason'], 'recording_denied')
+        self.assertIn('declined', fields['hint'])
+
     async def test_audio_connect_stall_reports_native_stage_without_stale_success(self):
         self.write(['SDK_INIT result=0', 'AUTO_JOIN_VOIP result=0 enabled=0',
                     'JOIN_REQUEST result=0', 'MEETING_STATUS state=3 error=101 reason=0',

@@ -111,6 +111,10 @@ class ZoomAudioMeeting:
     handshake = b'cancel-v1'
     older_handshakes = ()  # receivers built before an optional capability still connect
     capabilities = frozenset()
+    # Zoom: a host's mute pauses a reply and it resumes when the host unmutes. A browser meeting
+    # sets this, because there Sparkie unmutes itself (realtime_zoom_audio.pump).
+    mute_cuts_reply = False
+    on_muted = None  # called on every mute from the helper, for a transport that treats it as a stop
 
     async def connect(self):
         while True:
@@ -265,6 +269,8 @@ class ZoomAudioMeeting:
                     for future in self.playbacks.values():
                         if not future.done():
                             future.set_exception(ZoomMicrophoneMuted('Zoom microphone was muted during playback'))
+                    if self.on_muted is not None:
+                        self.on_muted()
                 elif kind in {b'S', b'D'} and len(data) == 4:
                     ident = struct.unpack('!I', data)[0]
                     entry = self.playbacks.get(ident)
@@ -439,6 +445,7 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
 
     handshake = b'cancel-v1,dual-input-v1,camera-v1'
     older_handshakes = (b'cancel-v1,dual-input-v1',)
+    speaker_prefix = 'zoom'  # speaker ids are '<prefix>:<number>'; browser meetings use their platform
 
     def __init__(self, runtime, binary, *, participant_audio=True, **kwargs):
         super().__init__(runtime, **kwargs)
@@ -467,7 +474,7 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
         user, timestamp = struct.unpack('!IQ', data[:12])
         if not user or timestamp > 86400000:
             raise RuntimeError('Invalid participant audio metadata')
-        ident = f'zoom:{user}'
+        ident = f'{self.speaker_prefix}:{user}'
         self.participant_frames[ident] = self.participant_frames.get(ident, 0) + 1
         if self.participant_frames[ident] == 1:
             self.on_event('zoom_participant_audio', speaker_id=ident, timestamp_ms=timestamp)
@@ -534,7 +541,7 @@ class ZoomMacAudioMeeting(ZoomAudioMeeting):
                     or not 0 < user['user_id'] < 2**32 or not isinstance(user.get('name'), str)
                     or len(user['name']) > 256 or type(user.get('is_self')) is not bool):
                 raise RuntimeError('Invalid Zoom participant metadata')
-            participants[f"zoom:{user['user_id']}"] = user
+            participants[f"{self.speaker_prefix}:{user['user_id']}"] = user
         self.participants = participants
         self.participant_names.update({ident: user['name'] for ident, user in participants.items() if user['name']})
         self.on_event('zoom_participants', participants=participants)

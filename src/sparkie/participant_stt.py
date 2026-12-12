@@ -1,5 +1,6 @@
 """Bounded per-participant streaming STT; provider connections are supplied by a factory."""
 import asyncio
+import bisect
 from contextlib import aclosing
 from dataclasses import replace
 
@@ -70,6 +71,7 @@ class ParticipantEars:
 
         async def audio(state):
             cursor = 0
+            lead = 0  # samples this stream has run ahead of the capture clock
             idle = 0
             try:
                 while True:
@@ -99,10 +101,30 @@ class ParticipantEars:
                     if gap:
                         yield AudioFrame(0, b'\0\0' * gap)
                         cursor += gap
+                    # Audio that arrives late (a transport that holds a burst back until it knows
+                    # whose it is) lands after quiet that already covered its time, so from here
+                    # the stream runs ahead of the capture clock. The audio is fed as it comes,
+                    # which keeps the end of a turn prompt, and capture_time() takes the lead off
+                    # what the provider reports. Under one chunk of quiet it is ordinary jitter.
+                    if abs(cursor - target - lead) >= 3200:
+                        lead = cursor - target
+                        state['leads'].append((cursor // 32, lead // 32))
                     yield frame
                     cursor += len(frame.pcm) // 2
             finally:
                 state['accepting'] = False
+
+        def capture_time(state, position_ms):
+            """A position in a speaker's stream, as the provider reports it, on the capture clock."""
+            leads = state['leads']
+            if not leads:
+                return state['origin'] + position_ms
+            after = bisect.bisect_right(leads, (position_ms, float('inf')))
+            stamp = position_ms - (leads[after - 1][1] if after else 0)
+            if after < len(leads):
+                # Quiet fed just before a late burst overlaps that burst's own time.
+                stamp = min(stamp, leads[after][0] - leads[after][1])
+            return state['origin'] + stamp
 
         async def padded_audio(state):
             async with aclosing(audio(state)) as stream:
@@ -131,11 +153,11 @@ class ParticipantEars:
                             else:
                                 speaking.discard(activity_id)
                             await output.put(replace(event, speaker_id=ident, stream_id=activity_id,
-                                                     timestamp_ms=state['origin'] + event.timestamp_ms))
+                                                     timestamp_ms=capture_time(state, event.timestamp_ms)))
                             continue
                         await output.put(replace(event, speaker_id=ident,
                             speaker=self.speaker_name(ident),
-                            timestamp_ms=state['origin'] + event.timestamp_ms,
+                            timestamp_ms=capture_time(state, event.timestamp_ms),
                             event_id=f"{ident}:{state['serial']}:{event.event_id}"))
                 for activity_id in sorted(speaking):
                     await output.put(SpeechActivity('stopped', round(state['last_ms']), ident, activity_id))
@@ -171,7 +193,7 @@ class ParticipantEars:
                             raise ProviderError('Participant STT concurrency limit reached')
                         serial += 1
                         state = dict(queue=asyncio.Queue(maxsize=self.queue_frames), accepting=True,
-                                     origin=frame.timestamp_ms, last_ms=frame.timestamp_ms, serial=serial)
+                                     origin=frame.timestamp_ms, last_ms=frame.timestamp_ms, serial=serial, leads=[])
                         active[ident] = state
                         task = asyncio.create_task(recognize(ident, state))
                         runners.add(task)

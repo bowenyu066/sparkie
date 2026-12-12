@@ -14,7 +14,9 @@ async function api(path, body) {
   return data;
 }
 
-function spaced(number) {
+const PLATFORMS = { meet: 'Google Meet', feishu: 'Feishu', tencent: 'Tencent Meeting' };
+function spaced(number, platform) {
+  if (PLATFORMS[platform]) return `${PLATFORMS[platform]} ${number}`;
   return number.length === 11 ? `${number.slice(0, 3)} ${number.slice(3, 7)} ${number.slice(7)}`
     : `${number.slice(0, 3)} ${number.slice(3, 6)} ${number.slice(6)}`;
 }
@@ -71,7 +73,7 @@ function renderSessions(sessions) {
       });
       actions.append(leave);
     }
-    item.append(el('span', 'm-title', session.name || spaced(session.number)), time, actions, el('span', 'm-state', session.label));
+    item.append(el('span', 'm-title', session.name || spaced(session.number, session.platform)), time, actions, el('span', 'm-state', session.label));
     const hint = session.error || session.hint;
     if (hint) item.append(el('span', 'm-hint', hint));
     return item;

@@ -1,0 +1,121 @@
+<!doctype html>
+<!-- A stand-in meeting for the browser helper's tests. Two remote people (Alice: a 440 Hz tone,
+     Bob: 880 Hz) reach the page over a real loopback WebRTC connection, each on a track of their
+     own; the page marks who is speaking a moment after the sound starts, as real products do.
+     ?knock=1 adds a waiting room; ?mixed=1 sends both people on one track; ?state=not_found
+     opens on that state instead of the join form. -->
+<html lang="en">
+<head><meta charset="utf-8"><title>Fake meeting</title></head>
+<body data-state="prejoin">
+<div id="prejoin"><input id="name" placeholder="Name"><button id="join">Join</button></div>
+<div id="room" hidden>
+  <div class="tile" data-id="a" data-name="Alice" data-speaking="0">Alice</div>
+  <div class="tile" data-id="b" data-name="Bob" data-speaking="0">Bob</div>
+  <div class="tile" id="me" data-id="me" data-self="1" data-speaking="0"></div>
+  <button id="mic">mic</button><button id="leave">Leave</button>
+  <button id="present">Present</button><button id="stop-present">Stop</button>
+  <video id="preview" autoplay muted playsinline width="320" height="180"></video>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+const fake = window.fake = { micRms: 0, micPeak: 0, video: null, shared: null, sharing: false };
+const $ = id => document.getElementById(id);
+if (params.get('state')) document.body.dataset.state = params.get('state');
+
+async function loopback(streams) {
+  const send = new RTCPeerConnection(), receive = new RTCPeerConnection();
+  send.onicecandidate = e => e.candidate && receive.addIceCandidate(e.candidate);
+  receive.onicecandidate = e => e.candidate && send.addIceCandidate(e.candidate);
+  receive.ontrack = e => {
+    const player = new Audio();
+    player.srcObject = new MediaStream([e.track]);
+    player.play().catch(() => {});
+  };
+  for (const stream of streams) for (const track of stream.getTracks()) send.addTrack(track, stream);
+  await send.setLocalDescription(await send.createOffer());
+  await receive.setRemoteDescription(send.localDescription);
+  await receive.setLocalDescription(await receive.createAnswer());
+  await send.setRemoteDescription(receive.localDescription);
+  fake.connections = [send, receive];
+}
+
+async function enter() {
+  document.body.dataset.state = 'joined';
+  document.body.dataset.mic = 'on';
+  $('prejoin').hidden = true; $('room').hidden = false;
+  $('me').dataset.name = $('name').value; $('me').textContent = $('name').value;
+  const context = fake.context = new AudioContext();
+  await context.resume();
+  // What Sparkie sends: measure its microphone and look at its camera.
+  const local = fake.local = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+  const analyser = context.createAnalyser();
+  analyser.fftSize = 2048;
+  context.createMediaStreamSource(new MediaStream(local.getAudioTracks())).connect(analyser);
+  const samples = new Float32Array(analyser.fftSize);
+  setInterval(() => {
+    analyser.getFloatTimeDomainData(samples);
+    let sum = 0, peak = 0;
+    for (const v of samples) { sum += v * v; peak = Math.max(peak, Math.abs(v)); }
+    fake.micRms = Math.sqrt(sum / samples.length);
+    fake.micPeak = Math.max(fake.micPeak, peak);
+  }, 50);
+  $('preview').srcObject = new MediaStream(local.getVideoTracks());
+  const probe = document.createElement('canvas');
+  probe.width = 64; probe.height = 36;
+  setInterval(() => {
+    const source = fake.shared || $('preview');
+    if (!source.videoWidth) return;
+    const pen = probe.getContext('2d', { willReadFrequently: true });
+    pen.drawImage(source, 0, 0, 64, 36);
+    fake.video = { width: source.videoWidth, height: source.videoHeight, pixel: [...pen.getImageData(32, 18, 1, 1).data] };
+  }, 200);
+  // The other people.
+  fake.gains = {};
+  const outputs = [];
+  const mixed = params.get('mixed') === '1' ? context.createMediaStreamDestination() : null;
+  for (const [id, hz] of [['a', 440], ['b', 880]]) {
+    const tone = context.createOscillator();
+    tone.frequency.value = hz;
+    const gain = fake.gains[id] = context.createGain();
+    gain.gain.value = 0;
+    const out = mixed || context.createMediaStreamDestination();
+    tone.connect(gain).connect(out);
+    tone.start();
+    if (!mixed) outputs.push(out.stream);
+  }
+  if (mixed) outputs.push(mixed.stream);
+  await loopback(outputs);
+  fake.ready = true;
+}
+
+// Someone starts or stops making sound; the page's mark follows 150 ms later.
+fake.speak = (id, on) => {
+  fake.gains[id].gain.value = on ? 0.3 : 0;
+  setTimeout(() => { document.querySelector(`.tile[data-id="${id}"]`).dataset.speaking = on ? '1' : '0'; }, 150);
+};
+fake.muteMe = () => { document.body.dataset.mic = 'muted'; };
+fake.end = () => { document.body.dataset.state = 'ended'; };
+
+$('join').onclick = () => {
+  if (params.get('knock') === '1') {
+    document.body.dataset.state = 'waiting';
+    setTimeout(enter, 1500);
+  } else enter();
+};
+$('mic').onclick = () => { document.body.dataset.mic = document.body.dataset.mic === 'on' ? 'muted' : 'on'; };
+$('leave').onclick = () => { document.body.dataset.state = 'ended'; };
+$('present').onclick = async () => {
+  const stream = fake.stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+  const view = fake.shared = document.createElement('video');
+  view.muted = true; view.srcObject = stream;
+  // Shared from the moment the stream exists; a stop may come before the preview plays.
+  fake.sharing = true;
+  view.play().catch(() => {});
+};
+$('stop-present').onclick = () => {
+  if (fake.stream) for (const track of fake.stream.getTracks()) track.stop();
+  fake.shared = null; fake.sharing = false;
+};
+</script>
+</body>
+</html>

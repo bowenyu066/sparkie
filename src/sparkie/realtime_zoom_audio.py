@@ -35,6 +35,7 @@ class ZoomPlayback:
     submitted: int = 0  # Acknowledged 32kHz bytes, excluding final zero padding.
     finished: bool = False
     drained: bool = False
+    unmute_asked: bool = False  # Browser meetings: this reply asked for the microphone once.
     cancelled: threading.Event = field(default_factory=threading.Event)
     pending: bytearray = field(default_factory=bytearray)
     resampler: PCMResampler = field(default_factory=lambda: PCMResampler(24000, 32000))
@@ -46,12 +47,14 @@ class ZoomPlayback:
 
 
 class RealtimeZoomAudio:
+    UNMUTE_WAIT_SECONDS = 10  # browser meetings: how long a new reply waits for its microphone
     PACKET_BYTES = 6400  # 100ms; native SDK paces its five 20ms frames.
     MAX_BUFFER_SECONDS = 120
     MAX_BUFFER_BYTES = 64000 * MAX_BUFFER_SECONDS  # Bounded backlog, not total reply duration.
 
     def __init__(self, meeting, *, on_event):
         self.meeting, self.on_event = meeting, on_event
+        self.transport = getattr(meeting, 'speaker_prefix', 'zoom')
         # Foreground consumes only the continuous mix; STT has an independent per-user queue.
         self.participant_transcription = hasattr(meeting, 'participant_audio_stream')
         if self.participant_transcription:
@@ -83,6 +86,10 @@ class RealtimeZoomAudio:
         self.gated_samples = 0
         self.output_allowed = lambda item_id: True
         self.output_drained = lambda: None
+        # Browser meetings: called when someone mutes Sparkie. The session replaces it with its own
+        # interruption, so its record of what was said ends where the audio did.
+        self.muted_reply = self.stop_speaking
+        self._mute_stop = None  # the stop that the current mute set off
 
     @property
     def duration_expired(self):
@@ -114,8 +121,10 @@ class RealtimeZoomAudio:
 
     async def join(self):
         await self.meeting.join()
+        if getattr(self.meeting, 'mute_cuts_reply', False):
+            self.meeting.on_muted = self._muted
         self.worker = asyncio.create_task(self.pump())
-        self.on_event('audio_open', transport='zoom', sample_rate=24000,
+        self.on_event('audio_open', transport=self.transport, sample_rate=24000,
                       zoom_sample_rate=32000, echo_mode='silence_during_playback_plus_350ms')
 
     async def audio(self):
@@ -236,6 +245,8 @@ class RealtimeZoomAudio:
                 # bridge cancels the old send before we retry this same packet.
                 # Native bridge pads its final 20ms frame. Only original samples count.
                 self._gate_until = time.monotonic() + len(pcm) / 64000 + .35
+                cuts = getattr(self.meeting, 'mute_cuts_reply', False)  # browser meetings only
+                unmuted = cuts and self.meeting.mic_ready.is_set()
                 self.play_task = asyncio.create_task(self.meeting.play_audio(pcm, 32000))
                 muted = False
                 try:
@@ -252,6 +263,33 @@ class RealtimeZoomAudio:
                 finally:
                     self.play_task = None
                     self._gate_until = time.monotonic() + .35
+                if muted and cuts:
+                    if output.cancelled.is_set():
+                        continue
+                    if unmuted or output.submitted or output.unmute_asked:
+                        # A browser participant unmutes itself, so a mute would only pause this reply
+                        # until Sparkie next asked for the microphone. Being muted while speaking (or
+                        # again, right after asking) ends the reply for good, like a barge-in.
+                        self.on_event('zoom_playback_muted', item_id=output.item_id, action='reply_cut',
+                                      note='Muted while speaking; the rest of this reply is never played.')
+                        await self._cut_for_mute(output)
+                        continue
+                    # Muted earlier, and this reply is new: ask the helper for the microphone, once.
+                    output.unmute_asked = True
+                    self._mute_stop = None
+                    self.on_event('zoom_playback_muted', item_id=output.item_id, action='unmute_requested',
+                                  note='New reply while muted; nothing of it was sent yet.')
+                    await self.meeting.request_unmute()
+                    if not await self._wait_unmuted(output, self.UNMUTE_WAIT_SECONDS):
+                        return
+                    if not self.meeting.mic_ready.is_set() and not output.cancelled.is_set():
+                        # The microphone did not come back (the host holds it, or the page would
+                        # not take the press). The reply is dropped like one cut by a mute, so the
+                        # session does not sit on it; the next thing Sparkie is asked tries again.
+                        self.on_event('zoom_playback_muted', item_id=output.item_id, action='reply_dropped',
+                                      note='The microphone did not come back; this reply is never played.')
+                        await self._cut_for_mute(output)
+                    continue
                 if muted:
                     self.on_event('zoom_playback_muted', item_id=output.item_id,
                                   note='Retry unacknowledged packet after unmute; up to 100ms may repeat.')
@@ -273,11 +311,35 @@ class RealtimeZoomAudio:
             self.meeting.request_stop()
             self.on_event('audio_failed', **failure_details(exc))
 
-    async def _wait_unmuted(self, output):
+    def _muted(self):
+        """Browser meetings: someone muted Sparkie (the helper's N). Speaking or not, that is a stop:
+        what it was saying ends there, and nothing it was not asked for (a finished task, a planned
+        remark) is said until someone speaks to it again. Without this a mute that found Sparkie
+        silent would only last until it next had something to announce."""
+        self._mute_stop = asyncio.create_task(self.muted_reply())
+        self._mute_stop.add_done_callback(self._mute_stopped)
+
+    def _mute_stopped(self, task):
+        if not task.cancelled() and task.exception() is not None and not self.stopped:
+            self.on_event('zoom_mute_stop_failed', **failure_details(task.exception()))
+
+    async def _cut_for_mute(self, output):
+        """End this reply for good. One stop per mute: the one the N packet set off, if it did."""
+        stop = self._mute_stop
+        if stop is None:
+            await self.muted_reply()
+        else:
+            await asyncio.shield(stop)
+        if not output.cancelled.is_set():
+            await self.stop_speaking()
+
+    async def _wait_unmuted(self, output, give_up=None):
+        """True once the microphone is back, the reply was cancelled, or `give_up` seconds passed."""
+        deadline = None if give_up is None else time.monotonic() + give_up
         while not self.meeting.mic_ready.is_set():
             if self.stopped or self.meeting.stopped.is_set() or self.meeting.failure:
                 return False
-            if output.cancelled.is_set():
+            if output.cancelled.is_set() or (deadline is not None and time.monotonic() >= deadline):
                 return True
             try:
                 await asyncio.wait_for(self.meeting.mic_ready.wait(), .2)
@@ -329,13 +391,16 @@ class RealtimeZoomAudio:
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
             self.worker = None
+        if self._mute_stop is not None and not self._mute_stop.done():
+            self._mute_stop.cancel()
+            await asyncio.gather(self._mute_stop, return_exceptions=True)
         try:
             await self.stop_speaking()
         finally:
             await self.meeting.leave()
 
     def diagnostics(self):
-        return {**self.meeting.diagnostics(), 'transport': 'zoom-realtime',
+        return {**self.meeting.diagnostics(), 'transport': self.transport + '-realtime',
                 'participant_transcription': self.participant_transcription,
                 'foreground_echo_mode': 'silence_during_playback_plus_350ms',
                 'transcription_echo_mode': 'exclude_sdk_self_track' if self.participant_transcription else 'foreground_gate',

@@ -102,6 +102,10 @@ measured end to end.
 
 ## Quick start
 
+[Mac app](docs/mac-app.md) covers installation, recovery and the standalone client for a private meeting server. The steps below configure a local development machine.
+
+For Google Meet, Feishu/Lark and experimental Tencent Meeting links, see [Browser meetings](docs/web-meetings.md).
+
 Sparkie is a research prototype, and the tested path is **macOS + Zoom + English**. Set aside about an hour the
 first time, most of it for the Zoom app. Each step ends with a check, and `uv run --frozen sparkie doctor` tells you
 what is still missing, with the fix for each item.
@@ -208,8 +212,7 @@ Start a meeting from the account that owns the Zoom app, then run:
 uv run --frozen sparkie app
 ```
 
-It opens `http://localhost:5178/join.html`. Enter the meeting number (not a personal room link) and the passcode, and
-press **Send Sparkie**. As host, admit Sparkie from the waiting room and click **Allow** when it asks to record. On
+With the local Mac app installed for this checkout, paste the invitation and press ⌘Return. Otherwise the launcher opens at `http://localhost:5178/join.html`. Enter the meeting number and passcode and press **Send Sparkie**. As host, admit Sparkie from the waiting room and click **Allow** when it asks to record. On
 the first join macOS may ask whether SparkieZoom may use the microphone and camera: allow both. The camera is never
 opened, since Sparkie sends its board as video.
 

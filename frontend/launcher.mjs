@@ -1,4 +1,7 @@
-// The launcher: send Sparkie into any Zoom meeting from the browser.
+// The launcher: send Sparkie into a Zoom, Google Meet, Tencent Meeting or Feishu/Lark meeting from the browser.
+//
+// A Google Meet, Tencent Meeting or Feishu link starts a session that joins in a browser page as a guest
+// (--transport meet or feishu; src/sparkie/web_audio.py) and needs no sign-in here. For Zoom:
 //
 // Each request starts one background voice session (python -m sparkie.realtime_session --transport
 // zoom) with the meeting number, optional passcode and, when someone has signed in with Zoom, an
@@ -15,32 +18,11 @@ import { loadEnv } from 'vite';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const python = path.join(root, '.venv/bin/python');
-// zoom.us and zoom.com and their subdomains, as in zoom_config.parse_meeting (the SDK joins through zoom.us).
-const ZOOM_HOSTS = /^(?:[\w-]+\.)*(?:zoom\.us|zoom\.com)$/i;
+import { parseInvitation } from './src/invitation.js';
+export { parseMeeting, parseWebMeeting, PLATFORM_NAMES } from './src/invitation.js';
 const RETRY_MS = 5000;              // a waiting join is tried again this often
 const RETRY_WINDOW_MS = 15 * 60000; // and given up after this long
 const MAX_SESSIONS = 4;
-
-// The same rules as sparkie.zoom_config.parse_meeting: a meeting number or a Zoom invitation link.
-export function parseMeeting(text) {
-  text = String(text ?? '').trim();
-  if (/^[\d\s-]+$/.test(text)) {
-    const number = text.replace(/[\s-]/g, '');
-    if (/^\d{9,11}$/.test(number)) return { number, passcode: null };
-    throw new Error('A meeting number has 9 to 11 digits.');
-  }
-  let url;
-  try { url = new URL(text.includes('://') ? text : 'https://' + text); } catch { url = null; }
-  if (!url || !['https:', 'http:', 'zoommtg:', 'zoomus:'].includes(url.protocol) || !ZOOM_HOSTS.test(url.hostname)) {
-    throw new Error('Paste a meeting number or a Zoom invitation link.');
-  }
-  if (url.pathname.startsWith('/my/')) throw new Error('Personal room links are not supported yet. Use the meeting number.');
-  const found = url.pathname.match(/\/(?:j|w|s|wc(?:\/join)?)\/(\d{9,11})(?:\/|$)/);
-  const confno = url.searchParams.get('confno');
-  const number = found ? found[1] : (/^\d{9,11}$/.test(confno || '') ? confno : null);
-  if (!number) throw new Error('That link has no meeting number in it.');
-  return { number, passcode: url.searchParams.get('pwd') || null };
-}
 
 const STAGES = {
   starting: 'Starting',
@@ -65,6 +47,22 @@ const REASONS = {
   waiting_room_timeout: 'Nobody admitted Sparkie from the waiting room.',
   meeting_failed: 'Zoom refused the join. Check the meeting number.',
   sdk_auth_failed: 'Zoom rejected Sparkie’s app credentials. Check ZOOM_CLIENT_ID and ZOOM_CLIENT_SECRET.',
+};
+// Browser meetings send their own hint with each failure (web_audio.FAILURE_HINTS); these cover the
+// timeouts, and a helper or browser that stopped during the join without saying why.
+const WEB_REASONS = {
+  attendee_listener_unavailable: 'The meeting bot is busy. Wait for the current session to finish.',
+  attendee_create_failed: 'The meeting service could not start Sparkie. Check the project credentials and bot settings.',
+  attendee_audio_timeout: 'No meeting audio arrived. Check admission and the audio callback connection.',
+  attendee_disconnected: 'The meeting audio connection closed.',
+  attendee_invalid_audio: 'The meeting service sent invalid audio.',
+  attendee_output_failed: 'Sparkie lost the connection while sending audio.',
+  attendee_output_backpressure: 'The meeting connection could not keep up with Sparkie’s voice.',
+  waiting_room_timeout: 'Nobody admitted Sparkie to the meeting.',
+  join_timeout: 'The meeting page did not let Sparkie in. Check the link and that guests may join.',
+  connecting_timeout: 'The meeting page did not load.',
+  audio_readiness_timeout: 'Sparkie got in but the meeting sent no audio.',
+  receiver_exited_during_join: 'The meeting browser stopped before Sparkie got into the meeting. Send Sparkie again.',
 };
 
 // The Zoom user whose OAuth sign-in provides on-behalf tokens. Kept in .runtime, readable only by you.
@@ -187,8 +185,14 @@ export class ZoomAccount {
 
 export class Launcher {
   constructor({ account = new ZoomAccount(), spawnChild = spawn, clock = Date.now, schedule = setTimeout, seconds = 3600,
-    workspaceServer = '127.0.0.1:8790', sessions = new Map() } = {}) {
+    backends = null, privateHost = false, macHost = false, workspaceServer = '127.0.0.1:8790', sessions = new Map() } = {}) {
     this.account = account;
+    this.privateHost = privateHost;
+    this.macHost = privateHost && macHost;
+    this.backends = backends ?? {
+      zoom: account.env?.SPARKIE_ZOOM_BACKEND || 'native',
+      meet: account.env?.SPARKIE_MEET_BACKEND || 'browser',
+    };
     this.workspaceServer = workspaceServer;
     this.spawnChild = spawnChild;
     this.clock = clock;
@@ -197,30 +201,48 @@ export class Launcher {
     this.sessions = sessions;  // shared across dev-server restarts (vite.config.mjs)
   }
   view(session) {
-    const { child, timer, passcode, ...rest } = session;
-    const boardUrl = session.workspaceId
+    const { child, timer, passcode, link, failHint, ...rest } = session;
+    const boardUrl = !this.privateHost && session.workspaceId
       ? '/dashboard.html?' + new URLSearchParams({ workspace_id: session.workspaceId, server: this.workspaceServer })
       : null;
     return { ...rest, label: STAGES[session.stage] || session.stage, boardUrl };
   }
   async list() {
-    return { account: await this.account.status(),
+    return { account: this.privateHost || this.backends.zoom === 'attendee'
+        ? { configured: false, signedIn: false, name: null } : await this.account.status(),
+      backends: this.backends, privateHost: this.privateHost,
       sessions: [...this.sessions.values()].sort((a, b) => b.startedAt - a.startedAt).map(s => this.view(s)) };
   }
   active(session) { return !['ended', 'failed'].includes(session.stage); }
 
+  async retry(id) {
+    const old = this.sessions.get(id);
+    if (!old || this.active(old)) throw new Error('Refresh the meeting list before trying again.');
+    return this.start({ meeting: old.link || old.number, passcode: old.passcode, name: old.name });
+  }
   async start({ meeting, passcode = '', name = '' } = {}) {
-    const { number, passcode: linked } = parseMeeting(meeting);
+    const { platform, number, passcode: linked, link } = parseInvitation(meeting);
+    if (this.privateHost && !['zoom', 'meet'].includes(platform)) throw new Error('Use Zoom or Google Meet.');
+    const managed = this.backends[platform] === 'attendee';
+    if ((managed || this.privateHost) && [...this.sessions.values()].some(s => (this.privateHost || s.managed) && this.active(s))) {
+      throw new Error('The meeting bot is busy. Leave the current meeting before sending Sparkie again.');
+    }
     if (typeof passcode !== 'string' || passcode.length > 64) throw new Error('The passcode is too long.');
     if (typeof name !== 'string' || name.length > 64) throw new Error('The name is too long.');
-    if ([...this.sessions.values()].some(s => s.number === number && this.active(s))) {
+    if ([...this.sessions.values()].some(s => s.number === number && (s.platform || 'zoom') === platform && this.active(s))) {
       throw new Error('Sparkie is already in that meeting.');
     }
     if ([...this.sessions.values()].filter(s => this.active(s)).length >= MAX_SESSIONS) {
       throw new Error(`Sparkie can be in at most ${MAX_SESSIONS} meetings at once.`);
     }
     for (const [id, s] of this.sessions) if (!this.active(s) && this.clock() - s.startedAt > 86400000) this.sessions.delete(id);
-    const session = { id: randomUUID(), number, passcode: passcode.trim() || linked || '', name: name.trim(),
+    if (this.privateHost && !this.macHost && !managed) throw new Error('This service supports managed bots only.');
+    const password = platform === 'meet' ? '' : passcode.trim() || linked || '';
+    if (managed && platform === 'zoom' && password && !/^[a-zA-Z0-9]+(?:[.]\d+)?$/.test(password)) {
+      throw new Error('Paste the full Zoom link with the embedded passcode.');
+    }
+    const session = { id: randomUUID(), platform, managed, link: link || null, number,
+      passcode: password, name: name.trim(),
       stage: 'starting', startedAt: this.clock(), attempts: 0, hint: null, error: null, workspaceId: null,
       onBehalf: false };
     this.sessions.set(session.id, session);
@@ -231,25 +253,41 @@ export class Launcher {
   async launch(session) {
     session.attempts += 1;
     session.stage = session.attempts > 1 ? 'waiting_for_you' : 'starting';
+    const web = session.platform && session.platform !== 'zoom';
     let token = null;
     let failure = null;
     try {
-      token = await this.account.onBehalfToken(session.number);
+      if (!web && !session.managed) token = await this.account.onBehalfToken(session.number);
     } catch (error) {
       failure = error;
     }
     if (session.stopped) { session.stage = 'ended'; return; }  // Leave pressed while the token was fetched
     if (failure) { session.stage = 'failed'; session.error = failure.message; return; }
     session.onBehalf = Boolean(token);
-    const env = { ...process.env, ZOOM_MEETING_ID: session.number, ZOOM_MEETING_PASSWORD: session.passcode,
-      ZOOM_OBF_TOKEN: token || '' };
+    // The link goes in the environment, not the arguments: it may carry a passcode.
+    const env = web
+      ? { ...process.env, SPARKIE_MEETING_LINK: session.link
+          + (session.passcode ? '?' + new URLSearchParams({ pwd: session.passcode }) : '') }
+      : { ...process.env, ZOOM_MEETING_ID: session.number, ZOOM_MEETING_PASSWORD: session.passcode,
+          ZOOM_OBF_TOKEN: token || '' };
+    const transport = web ? session.platform : 'zoom';
+    if (this.backends[transport]) env['SPARKIE_' + transport.toUpperCase() + '_BACKEND'] = this.backends[transport];
+    delete env.SPARKIE_HOST_PASSWORD;
+    if (this.privateHost) {
+      env.SPARKIE_TASK_BACKEND = 'off';
+      env.SPARKIE_WAKE_ROUTER = 'rules';
+      env.SPARKIE_WORKSPACE_SERVER = '127.0.0.1:0';
+      env.SPARKIE_SCOUT = 'off';
+      env.SPARKIE_ZOOM_AUTO_WORKSPACE = '0';
+      env.SPARKIE_ZOOM_BOARD = 'off';
+    }
     if (session.name) env.SPARKIE_MEETING_TITLE = session.name;
     // The session ends when this launcher does (its stdin closes).
     env.SPARKIE_STOP_ON_STDIN_CLOSE = '1';
     let child;
     try {
-      child = this.spawnChild(python, ['-m', 'sparkie.realtime_session', '--transport', 'zoom',
-        '--seconds', String(this.seconds), '--output', 'output/zoom'],
+      child = this.spawnChild(python, ['-m', 'sparkie.realtime_session', '--transport', transport,
+        '--seconds', String(this.seconds), '--output', 'output/' + transport],
         { cwd: root, env, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
     } catch {
       session.stage = 'failed';
@@ -259,6 +297,7 @@ export class Launcher {
     child.stdin?.on('error', () => {});
     session.child = child;
     session.reason = null;
+    session.failHint = null;
     const lines = createInterface({ input: child.stdout });
     lines.on('line', line => {
       let event;
@@ -284,7 +323,10 @@ export class Launcher {
       if (session.stage === 'failed') {
         const reason = session.reason === 'external_meeting_restricted' && session.onBehalf
           ? 'external_meeting_unpublished' : session.reason;
-        session.error ||= REASONS[reason] || session.hint || 'Sparkie stopped. See the session log in output/zoom.';
+        // A browser session's last progress hint ("Ask someone to admit Sparkie.") says where it
+        // was, not why it failed: only a hint that came with the failure is shown as the cause.
+        session.error ||= ((web || session.managed) ? WEB_REASONS[reason] || session.failHint : REASONS[reason] || session.hint)
+          || `Sparkie stopped. See the session log in output/${transport}.`;
       }
     });
   }
@@ -303,7 +345,7 @@ export class Launcher {
       case 'zoom_join_failed':
       case 'session_failed':
         session.reason ||= typeof event.reason === 'string' ? event.reason : 'session_failed';
-        if (typeof event.hint === 'string') session.hint = event.hint;
+        if (typeof event.hint === 'string') session.hint = session.failHint = event.hint;
         return;
       case 'configuration_error':
         session.reason ||= 'configuration_error';
@@ -351,7 +393,7 @@ function loopback(req) {
 }
 
 // Vite plugin: /api/zoom/*. Only this computer may use it; the session list and sign-in act for you.
-export function launcherApi(port, launcher = new Launcher()) {
+export function launcherApi(port, launcher = new Launcher(), publicOrigin = null) {
   return {
     name: 'sparkie-launcher', apply: 'serve',
     configureServer(server) {
@@ -362,13 +404,16 @@ export function launcherApi(port, launcher = new Launcher()) {
         };
         const redirect = location => { res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' }); res.end(); };
         const host = req.headers.host || '';
-        const origin = `http://${host}`;
-        if (!loopback(req) || ![`localhost:${port}`, `127.0.0.1:${port}`].includes(host)) {
+        const origin = publicOrigin || `http://${host}`;
+        if (!loopback(req) || (publicOrigin ? host !== new URL(publicOrigin).host : ![`localhost:${port}`, `127.0.0.1:${port}`].includes(host))) {
           return send(403, { error: 'Open the launcher on this computer.' });
         }
         const url = new URL(req.url, origin);
         try {
           if (req.method === 'GET' && url.pathname === '/sessions') return send(200, await launcher.list());
+          if (launcher.backends?.zoom === 'attendee' && ['/login', '/callback', '/logout'].includes(url.pathname)) {
+            return send(404, { error: 'Zoom is connected by the meeting service.' });
+          }
           if (req.method === 'GET' && url.pathname === '/login') return redirect(launcher.account.loginUrl(origin));
           if (req.method === 'GET' && url.pathname === '/callback') {
             try {
@@ -388,6 +433,7 @@ export function launcherApi(port, launcher = new Launcher()) {
             }
             const value = JSON.parse(body || '{}');
             if (url.pathname === '/sessions') return send(200, await launcher.start(value));
+            if (url.pathname === '/retry') return send(200, await launcher.retry(value.id));
             if (url.pathname === '/stop') return send(200, launcher.stop(value.id));
             if (url.pathname === '/logout') { await launcher.account.signOut(); return send(200, await launcher.list()); }
             if (url.pathname === '/callback') {
