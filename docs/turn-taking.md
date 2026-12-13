@@ -59,4 +59,4 @@ an interruption.
 - Sparkie removes its own Zoom track, but echo from a loudspeaker into someone's microphone is left to Zoom's
   echo cancellation.
 - Every step waits for its input, so Sparkie replies about two seconds later than the voice model alone (see the
-  benchmark results in the [README](../README.md#results)).
+  benchmark results in the [README](../README.md#so-does-it-work)).

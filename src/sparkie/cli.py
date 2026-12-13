@@ -117,7 +117,7 @@ def doctor():
         if backend == "off":
             continue
         if not shutil.which(backend):
-            check(f"{backend.upper()}_CLI", False, f"install the {backend} CLI (README, step 1)")
+            check(f"{backend.upper()}_CLI", False, f"install the {backend} CLI (docs/setup.md, step 1)")
         elif backend in LOGIN_STATUS:
             check(f"{backend.upper()}_LOGIN", getattr(_run(LOGIN_STATUS[backend]), "returncode", 1) == 0,
                   LOGIN_COMMAND[backend])

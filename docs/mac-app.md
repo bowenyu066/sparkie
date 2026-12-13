@@ -6,7 +6,7 @@ If the service disconnects, the window checks for the existing session automatic
 
 ## Local build
 
-On Apple Silicon with macOS 14 or later and the Xcode toolchain, complete the local setup in the [README](../README.md), then run:
+On Apple Silicon with macOS 14 or later and the Xcode toolchain, complete the local [setup](setup.md), then run:
 
 ```sh
 uv run --frozen python scripts/build-mac-app.py --install
