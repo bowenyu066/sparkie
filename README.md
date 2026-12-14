@@ -4,6 +4,7 @@
 <h1 align="center">Sparkie</h1>
 <p align="center"><strong>A voice agent that takes part in meetings like a colleague.</strong></p>
 <p align="center">
+  <a href="https://bowenyu066.github.io/sparkie/">Website</a>,
   <a href="#why-meetings-are-hard">Why</a>,
   <a href="#how-it-works">How it works</a>,
   <a href="#so-does-it-work">Results</a>,
