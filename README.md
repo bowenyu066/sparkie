@@ -1,11 +1,10 @@
 <p align="center">
-  <img src="docs/assets/sparkie-icon.png" alt="Sparkie" width="140">
+  <img src="docs/assets/sparkie-symbol.svg" alt="Sparkie" width="120">
 </p>
 <h1 align="center">Sparkie</h1>
 <p align="center"><strong>A voice agent that takes part in meetings like a colleague.</strong></p>
 <p align="center">
   <a href="#why-meetings-are-hard">Why</a>,
-  <a href="#the-mac-app">Mac app</a>,
   <a href="#how-it-works">How it works</a>,
   <a href="#so-does-it-work">Results</a>,
   <a href="#try-it-yourself">Try it</a>,
@@ -42,30 +41,6 @@ and only now and then to the assistant. A good meeting colleague does four thing
 Sparkie started as a weekend hack at HackMIT 2026, and we kept going with it as our final project for MIT 6.S978
 (Fall 2026). The question we wanted to answer was whether careful engineering around an existing voice model,
 GPT-Realtime-2.1 in our case, could turn it into a good meeting colleague without retraining it.
-
-## The Mac app
-
-![The Sparkie Mac app: an invitation field on the left, and each meeting with its stage, board and leave controls on the right](docs/assets/mac-app.png)
-
-The simplest way to send Sparkie into a meeting is the Mac app. You paste an invitation, press ⌘Return, and watch
-each meeting move from joining to live, with its board one click away and a link to take Sparkie out when you're
-done. It stays in your menu bar after you close the window, and it comes in English and Chinese. If you'd rather not
-build the app, the same launcher runs in your browser at `http://localhost:5178/join.html`.
-
-Zoom is the path we've properly tested so far. Google Meet, Feishu and Tencent Meeting are newer and work
-by having Sparkie join through a browser, so please treat them as experimental for now. The app itself takes Zoom
-and Google Meet invitations, while the browser launcher takes the others as well.
-
-| Platform | How Sparkie joins | Status |
-| --- | --- | --- |
-| Zoom | A native helper on the Zoom Meeting SDK, with a separate audio stream for each participant | The tested path, used in all of our live meetings |
-| Google Meet | A browser with its own signed-in profile | Experimental |
-| Feishu and Lark | A browser with its own signed-in profile | Experimental |
-| Tencent Meeting | A browser, for invitations that offer a browser join | Experimental |
-
-[Mac app](docs/mac-app.md) walks you through the build and shows how one Mac or a private server can host the
-meetings for the app on another machine, and [Browser meetings](docs/web-meetings.md) covers Google Meet, Feishu
-and Tencent Meeting.
 
 ## How it works
 
@@ -152,24 +127,28 @@ uv run --frozen sparkie doctor
 
 `doctor` tells you what's still missing and how to fix each item, and [Setup](docs/setup.md) walks you through all
 seven steps, from installing the tools to your first meeting. Expect it to take about an hour the first time, most
-of it spent on the Zoom app. Once every line says `OK`, start a meeting and run either of these.
+of it spent on the Zoom app. Once every line says `OK`, build Sparkie and open it.
 
 ```bash
-# the launcher, in your browser
-uv run --frozen sparkie app
-# or the Mac app, installed in ~/Applications
 uv run --frozen python scripts/build-mac-app.py --install
+open ~/Applications/Sparkie.app
 ```
 
-Then send Sparkie in, admit it from the waiting room, allow it to record, and say hello.
+![Sparkie on a Mac: a field for the meeting invitation, and each meeting with its stage, its board and a link to leave](docs/assets/mac-app.png)
+
+Start a meeting, paste its invitation and press ⌘Return. Then admit Sparkie from the waiting room, allow it to
+record, and say hello.
 
 > "Hey Sparkie, can you hear me?"
 >
 > "Sparkie, compare the two options we just discussed and put a one-page recommendation on the board."
 
-When you want to go further, [Running Sparkie](docs/running.md) covers the launcher, the command line, the scout's
-settings, the board and records, and [troubleshooting](docs/troubleshooting.md) is there for when something goes
-wrong.
+Sparkie stays in your menu bar after you close the window, and if you'd rather not build it, `uv run --frozen
+sparkie app` opens the same launcher in your browser. When you want to go further,
+[Running Sparkie](docs/running.md) covers the launcher, the command line, the scout's settings, the board and
+records, [Sparkie for Mac](docs/mac-app.md) shows how one Mac or a private server can host the meetings for
+another, [browser meetings](docs/web-meetings.md) covers Google Meet, Feishu and Tencent Meeting, and
+[troubleshooting](docs/troubleshooting.md) is there for when something goes wrong.
 
 ## Repository
 
@@ -219,7 +198,7 @@ scripted meeting through the scout without Zoom, calling the scout's model for r
 
 Sparkie started at a hackathon in September 2026 ([original repository](https://github.com/Hope7Happiness/sparkie),
 [website](https://hope7happiness.github.io/sparkie/), [demo video](https://youtu.be/-kOeUK9_kIs)), and the commits
-from that weekend are still in this repository's history. A big thank-you to Yifan Kang and Hanhong Zhao for their
+from that weekend are still in this repository's history. A big thank-you to [Yifan Kang](https://yifank.github.io/) and [Hanhong Zhao](https://hope7happiness.github.io/) for their
 extensive work on that first prototype.
 
 The 6.S978 version was built by [Bowen Yu](https://bowenyu066.github.io/) (Zoom bridge, workers, scout, board and launcher, benchmarks), [Yeyin Zhu](https://www.linkedin.com/in/yeyin-zhu-571b072a4/) (offline replay and checks, Tinker reply backend, result checks, task revisions) and [Zehua Wang](https://zehuaw1.github.io/) (proactive

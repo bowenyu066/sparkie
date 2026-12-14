@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sparkie, a voice agent that takes part in meetings like a colleague</title>
+<meta name="description" content="Sparkie joins your meeting as a participant, stays quiet while people talk among themselves, answers when someone turns to it, and gets real work done in the background.">
+<link rel="icon" href="assets/sparkie-symbol.svg" type="image/svg+xml">
+<link rel="stylesheet" href="font.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header class="top">
+  <a class="brand" href="#"><svg class="mark" viewBox="0 0 240 240" aria-hidden="true"><g transform="translate(120 129)"><path d="M32 -53 55 -92" stroke="#62ead6" stroke-width="12" stroke-linecap="round"/><circle cx="57" cy="-95" r="16" fill="#ffcf5c"/><path d="M-96 -14C-96 -48 -73 -67 -41 -67H41C74 -67 96 -47 96 -14V10C96 45 74 65 41 65H-7L-49 90Q-62 97 -59 80L-57 63C-83 58 -96 38 -96 10Z" fill="#62ead6"/><rect x="-38" y="-27.5" width="24" height="53" rx="12" fill="#0c1b2d"/><rect x="14" y="-27.5" width="24" height="53" rx="12" fill="#0c1b2d"/></g></svg>Sparkie</a>
+  <nav aria-label="Sections">
+    <a href="#why">Why</a>
+    <a href="#how">How it works</a>
+    <a href="#results">Results</a>
+    <a href="#try">Try it</a>
+    <a href="https://github.com/bowenyu066/sparkie">GitHub</a>
+  </nav>
+</header>
+
+<section class="hero">
+  <div class="wrap">
+    <h1><svg class="mark big" viewBox="0 0 240 240" aria-hidden="true"><g transform="translate(120 129)"><path d="M32 -53 55 -92" stroke="#62ead6" stroke-width="12" stroke-linecap="round"/><circle cx="57" cy="-95" r="16" fill="#ffcf5c"/><path d="M-96 -14C-96 -48 -73 -67 -41 -67H41C74 -67 96 -47 96 -14V10C96 45 74 65 41 65H-7L-49 90Q-62 97 -59 80L-57 63C-83 58 -96 38 -96 10Z" fill="#62ead6"/><rect x="-38" y="-27.5" width="24" height="53" rx="12" fill="#0c1b2d"/><rect x="14" y="-27.5" width="24" height="53" rx="12" fill="#0c1b2d"/></g></svg>Sparkie</h1>
+    <p class="sub">A voice agent that takes part in meetings like a colleague.</p>
+    <figure class="film">
+      <div class="screen">
+        <video id="film" controls playsinline preload="metadata" poster="media/poster.jpg" src="media/sparkie-film.mp4"></video>
+        <button id="play" type="button" hidden>Play the film, 4 min</button>
+      </div>
+      <figcaption><a href="board/index.html?replay=demo/popup-raw-2.json&amp;play=0">See a whole meeting, uncut</a></figcaption>
+    </figure>
+    <p class="links"><a href="#try">Try it yourself</a><a href="https://github.com/bowenyu066/sparkie">View on GitHub</a></p>
+  </div>
+</section>
+
+<main class="sheet">
+
+  <section id="why" class="wrap">
+    <h2>Why meetings are hard</h2>
+    <div class="two">
+      <div class="prose">
+        <p>AI agents are great tools, but they still live in a separate chat window. You stop the meeting, open ChatGPT, paste in what everyone just said, wait, then copy the answer back, and by then the conversation has moved on.</p>
+        <p>Voice assistants don't fix this on their own, because they're built for one person talking to one assistant and reply the moment you stop talking. That's great in a one-on-one chat and pretty awkward in a meeting, where people mostly talk to each other.</p>
+      </div>
+      <p class="claim">We played the same recordings to a voice assistant on its own and to Sparkie. When one person asked another a question and paused, the assistant jumped in <span class="num">50</span> times out of <span class="num">50</span>. <span class="hit">Sparkie didn't jump in once.</span></p>
+    </div>
+  </section>
+
+  <section id="what" class="wrap">
+    <h2>What Sparkie does in your meeting</h2>
+    <ol class="stills">
+      <li><img src="media/moment-1.jpg" alt="Sofia jokes about Sparkie, and Sparkie only listens" width="1280" height="720" loading="lazy"><p>Has the whole context, and knows when to speak and when to stay quiet.</p></li>
+      <li><img src="media/moment-2.jpg" alt="Sparkie starts a price check that nobody asked it for" width="1280" height="720" loading="lazy"><p>Takes work on by itself.</p></li>
+      <li><img src="media/moment-3.jpg" alt="Two searches running while the meeting goes on" width="1280" height="720" loading="lazy"><p>Does complicated work in the background.</p></li>
+      <li><img src="media/moment-4.jpg" alt="Sparkie's permit report, shared with the meeting" width="1280" height="720" loading="lazy"><p>Puts its work on the screen.</p></li>
+    </ol>
+  </section>
+
+  <section id="how" class="wrap">
+    <h2>How it works</h2>
+    <p class="intro">A regular voice assistant decides everything in one step. Sparkie hands each decision to the part that can make it well. Pick a part to see what it does.</p>
+    <div class="diagram">
+      <svg viewBox="0 0 1180 400" role="group" aria-label="Sparkie's architecture">
+        <defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z"/></marker></defs>
+        <g class="wires">
+          <path d="M150 195H200"/><text x="175" y="183" text-anchor="middle">audio</text>
+          <path d="M350 160H390V75H430"/>
+          <path d="M350 195H430"/>
+          <path d="M350 230H390V315H430"/>
+          <path d="M660 75H770"/><text x="715" y="63" text-anchor="middle">addressed</text>
+          <path d="M660 185H770"/><text x="715" y="173" text-anchor="middle">release</text>
+          <path d="M890 160V110"/><text x="902" y="141">ready</text>
+          <path d="M500 280V230"/><text x="490" y="261" text-anchor="end">watches</text>
+          <path d="M590 230V280"/><text x="600" y="261">a yes</text>
+          <path d="M660 300H715V212H770"/><text x="725" y="262">plans</text>
+          <path d="M660 322H770"/>
+          <path d="M770 340H660"/><text x="715" y="364" text-anchor="middle">work, results</text>
+          <path class="both" d="M1010 75H1050V315H1010"/><text x="1062" y="190">work,</text><text x="1062" y="212">results</text>
+          <path d="M890 40V14H85V120"/><text x="490" y="34" text-anchor="middle">speaks</text>
+        </g>
+        <g class="node" data-part="zoom" tabindex="0" role="button" aria-pressed="false"><rect x="20" y="120" width="130" height="150"/><text class="name" x="85" y="188" text-anchor="middle">Zoom</text><text x="85" y="214" text-anchor="middle">a track each</text></g>
+        <g class="node" data-part="transcript" tabindex="0" role="button" aria-pressed="false"><rect x="200" y="120" width="150" height="150"/><text class="name" x="275" y="188" text-anchor="middle">Transcript</text><text x="275" y="214" text-anchor="middle">with names</text></g>
+        <g class="node" data-part="wake" tabindex="0" role="button" aria-pressed="true"><rect x="430" y="40" width="230" height="70"/><text class="name" x="545" y="70" text-anchor="middle">Wake check</text><text x="545" y="94" text-anchor="middle">is this line for Sparkie?</text></g>
+        <g class="node" data-part="watches" tabindex="0" role="button" aria-pressed="false"><rect x="430" y="160" width="230" height="70"/><text class="name" x="545" y="190" text-anchor="middle">Fast watches</text><text x="545" y="214" text-anchor="middle">a check on every line</text></g>
+        <g class="node" data-part="scout" tabindex="0" role="button" aria-pressed="false"><rect x="430" y="280" width="230" height="70"/><text class="name" x="545" y="310" text-anchor="middle">Scout</text><text x="545" y="334" text-anchor="middle">follows the meeting</text></g>
+        <g class="node" data-part="voice" tabindex="0" role="button" aria-pressed="false"><rect x="770" y="40" width="240" height="70"/><text class="name" x="890" y="70" text-anchor="middle">Voice</text><text x="890" y="94" text-anchor="middle">one GPT-Realtime session</text></g>
+        <g class="node" data-part="queue" tabindex="0" role="button" aria-pressed="false"><rect x="770" y="160" width="240" height="70"/><text class="name" x="890" y="190" text-anchor="middle">Speech queue</text><text x="890" y="214" text-anchor="middle">checked before speaking</text></g>
+        <g class="node" data-part="workers" tabindex="0" role="button" aria-pressed="false"><rect x="770" y="280" width="240" height="70"/><text class="name" x="890" y="310" text-anchor="middle">Workers</text><text x="890" y="334" text-anchor="middle">Codex or Claude, in parallel</text></g>
+      </svg>
+    </div>
+    <div class="part" aria-live="polite">
+      <div id="parts" class="tabs" role="group" aria-label="Parts of Sparkie"></div>
+      <p id="part-text"></p>
+    </div>
+  </section>
+
+  <section id="results" class="wrap">
+    <h2>So, does it work?</h2>
+    <div class="two">
+      <img class="chart" src="assets/duplex-mpe.png" alt="Sparkie answers more requests correctly than published speech models while staying silent when not addressed" width="1280" height="1000">
+      <div class="prose">
+        <p class="claim">Pretty well! Sparkie is quiet when it should be and useful when it's asked.</p>
+        <p>On a public benchmark for conversations with several people, Sparkie answered more requests correctly than any published speech model, and it stayed silent almost every time nobody was talking to it.</p>
+        <p>Knowing who's speaking turned out to matter a lot. Just adding speaker names took the share of its debate verdicts judged acceptable from 34% to 81%.</p>
+        <p>We also ran it through more than a dozen meetings of up to 30 minutes, where it stayed out of side conversations, kept chatting while its workers researched and drafted, and restarted or cancelled tasks whenever people changed their minds.</p>
+        <p><a href="https://github.com/bowenyu066/sparkie/blob/main/docs/results.md">Read the full results</a></p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<section id="try" class="try">
+  <div class="wrap two">
+    <div>
+      <h2>Try it yourself</h2>
+      <p>Sparkie is open source. Open it on your Mac, paste your meeting link, and it joins the call.</p>
+      <p class="links"><a href="https://github.com/bowenyu066/sparkie/blob/main/docs/setup.md">Follow the setup guide</a><a href="https://github.com/bowenyu066/sparkie">View on GitHub</a></p>
+    </div>
+    <img class="shot" src="assets/mac-app.png" alt="Sparkie on a Mac: a field for the meeting link, and the meetings it is in" width="2080" height="1080">
+  </div>
+</section>
+
+<footer class="foot">
+  <div class="wrap">
+    <p>Sparkie started as a weekend hack at HackMIT 2026 and grew into our final project for MIT 6.S978. It was built by <a href="https://bowenyu066.github.io/">Bowen Yu</a>, <a href="https://www.linkedin.com/in/yeyin-zhu-571b072a4/">Yeyin Zhu</a> and <a href="https://zehuaw1.github.io/">Zehua Wang</a>, on a first prototype made with <a href="https://yifank.github.io/">Yifan Kang</a> and <a href="https://hope7happiness.github.io/">Hanhong Zhao</a>.</p>
+    <p>Released under the <a href="https://github.com/bowenyu066/sparkie/blob/main/LICENSE">MIT License</a>.</p>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>
