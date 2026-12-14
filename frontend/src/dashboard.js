@@ -27,7 +27,7 @@ const ACTS = {WebSearch: 'search', WebFetch: 'read', Read: 'read', Grep: 'read',
 const ACT_LABEL = {search: 'Searching the web', read: 'Reading sources', write: 'Writing', run: 'Working', wait: 'Queued'};
 
 function fresh() {
-  return {t: 0, i: 0, people: null, talk: {}, think: null, asker: null, lastSpeaker: null, said: [], last: {}, items: new Map(), tasks: new Map()};
+  return {t: 0, i: 0, people: null, talk: {}, think: null, asker: null, lastSpeaker: null, said: [], last: {}, items: new Map(), tasks: new Map(), report: null};
 }
 
 function apply(S, ev) {
@@ -38,6 +38,7 @@ function apply(S, ev) {
   else if (kind === 'line') { S.last[ev[2]] = ev[3]; S.lastSpeaker = ev[2]; }
   else if (kind === 'think') { S.think = t; S.asker = S.lastSpeaker; }
   else if (kind === 'say') { S.said.push({t, text: ev[2], to: ev[3], quote: ev[3] ? S.last[ev[3]] : ''}); S.think = null; }
+  else if (kind === 'report') S.report = ev[2];  // a replay carries the report itself; null takes it down
   else if (kind === 'item') S.items.set(ev[2].id, {...ev[2], seen: S.items.get(ev[2].id)?.seen ?? t});
   else if (kind === 'task') {
     const k = ev[2];
@@ -61,6 +62,7 @@ if (trial) {
 }
 
 let data = null, S = fresh(), now = 0, playing = false, speed = 4, people = [];
+let sound = null;  // a replay's recording, when its file names one: the board then follows the recording's clock
 
 function seek(to) {
   if (to < S.t) S = fresh();
@@ -188,30 +190,69 @@ function render() {
   const v = voiceState();
   renderTop(v); renderVoice(v); renderWork(); renderOwners();
   if (data && !$('player').hidden) { $('seek').value = Math.round(now / data.duration_ms * 1000); $('pos').textContent = mmss(now); }
+  if (data && data.captions) renderCaptions();
+  if (data && (S.report?.artifact_id ?? null) !== report.id) S.report ? showReport(S.report.artifact_id, {http: ''}, {artifact: S.report}) : hideReport();
+}
+
+// A replay may carry captions: [start ms, end ms, speaker, words]. People talk at once, so the three
+// newest lines being said are shown together.
+let captioned = '';
+function renderCaptions() {
+  const live = data.captions.filter(c => c[0] <= now && now < c[1]).slice(-3);
+  const html = live.map(c => `<p${c[2] === 'Sparkie' ? ' class="own"' : ''}><b>${esc(c[2])}</b> ${esc(c[3])}</p>`).join('');
+  if (html !== captioned) $('captions').innerHTML = captioned = html;
 }
 
 function fit() {
-  const bar = $('player').hidden ? 0 : 64;
+  const player = $('player').hidden ? 0 : 64;
+  // Captions sit between the stage and the replay bar, at the stage's own scale.
+  const strip = $('captions').hidden ? 0 : Math.round(96 * Math.min(innerWidth / 1280, (innerHeight - player) / 720));
+  const bar = player + strip;
   const k = Math.min(innerWidth / 1280, (innerHeight - bar) / 720);
   $('stage').style.transform = `translate(-50%, -50%) scale(${k})`;
   $('fit').style.bottom = bar + 'px';
+  $('captions').style.cssText = `bottom:${player}px;height:${strip}px;font-size:${Math.max(11, 24 * k)}px`;
 }
 
-function toggle(on) { playing = on; $('play').textContent = on ? 'Pause' : 'Play'; }
+function toggle(on) {
+  playing = on;
+  $('play').textContent = on ? 'Pause' : 'Play';
+  if (!sound) return;
+  if (!on) return sound.pause();
+  if (sound.ended || now >= data.duration_ms) jump(0);
+  // A browser may refuse sound before the visitor has clicked anything: then stay paused, ready for a click.
+  sound.play().catch(() => { if (playing) toggle(false); });
+}
+
+// Move a replay to a moment (ms), keeping its recording in step.
+function jump(to) {
+  seek(Math.max(0, Math.min(data.duration_ms, to)));
+  if (sound) sound.currentTime = now / 1000;
+  render();
+}
 
 async function replay(url) {
   data = await (await fetch(url)).json();
   people = data.participants.sort((a, b) => b.self - a.self);
   $('title').textContent = data.title || 'Meeting';
+  if (data.audio) {
+    sound = new Audio(new URL(data.audio, new URL(url, location.href)));
+    sound.preload = 'auto';
+    sound.addEventListener('ended', () => toggle(false));
+    $('speed').hidden = true;  // a recording plays at its own speed
+  }
   $('player').hidden = false;
+  $('captions').hidden = !data.captions;
   fit();
   const params = new URLSearchParams(location.search);
-  seek(Number(params.get('at') || 0) * 1000);
-  render();
+  jump(Number(params.get('at') || 0) * 1000);
+  // A page that embeds the board can start any moment from its own buttons: board.play(seconds).
+  window.board = {play(at) { if (at != null) jump(at * 1000); toggle(true); }, pause() { toggle(false); }};
   let last = performance.now(), tick = 0;
   const loop = ts => {
     const dt = ts - last; last = ts;
-    if (playing) { seek(Math.min(data.duration_ms, now + dt * speed)); if (now >= data.duration_ms) toggle(false); }
+    if (playing && sound) seek(Math.min(data.duration_ms, sound.currentTime * 1000));
+    else if (playing) { seek(Math.min(data.duration_ms, now + dt * speed)); if (now >= data.duration_ms) toggle(false); }
     if (playing && ts - tick > 90) { tick = ts; render(); }
     requestAnimationFrame(loop);
   };
@@ -240,17 +281,18 @@ function hideReport() {
   $('report-body').textContent = ''; $('report-body').style.transform = '';
   blobUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
 }
-async function showReport(id, base, {reload = true} = {}) {
+async function showReport(id, base, {reload = true, artifact = null} = {}) {
   // A present of the report already up reloads it (it may have been presented while still being
   // written); a reconnect that finds the same report up leaves it where it is.
   if (!id || (id === report.id && !reload && !report.failed)) return;
   const version = ++report.version;
   report.id = id; report.failed = false;
-  let artifact = null;
-  try {
-    const response = await fetch(`${base.http}/api/artifacts/${encodeURIComponent(id)}`);
-    if (response.ok) artifact = await response.json();
-  } catch { /* shown as unavailable below */ }
+  if (!artifact) {
+    try {
+      const response = await fetch(`${base.http}/api/artifacts/${encodeURIComponent(id)}`);
+      if (response.ok) artifact = await response.json();
+    } catch { /* shown as unavailable below */ }
+  }
   if (version !== report.version) return;
   cancelAnimationFrame(report.scroll); report.scroll = null;
   blobUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
@@ -349,7 +391,7 @@ function live(workspaceId, base, title) {
 }
 
 $('play').addEventListener('click', () => toggle(!playing));
-$('seek').addEventListener('input', e => { seek(e.target.value / 1000 * data.duration_ms); render(); });
+$('seek').addEventListener('input', e => jump(e.target.value / 1000 * data.duration_ms));
 $('speed').addEventListener('change', e => { speed = Number(e.target.value); });
 addEventListener('resize', fit);
 fit();

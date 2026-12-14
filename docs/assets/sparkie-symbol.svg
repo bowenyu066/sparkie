@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img">
+<title>Sparkie</title>
+<g transform="translate(120 129)">
+<path d="M32 -53 L55 -92" stroke="#62EAD6" stroke-width="12" stroke-linecap="round"/>
+<circle cx="57" cy="-95" r="16" fill="#FFCF5C"/>
+<path d="M-96 -14 C-96 -48 -73 -67 -41 -67 H41 C74 -67 96 -47 96 -14 V10 C96 45 74 65 41 65 H-7 L-49 90 Q-62 97 -59 80 L-57 63 C-83 58 -96 38 -96 10 Z" fill="#62EAD6"/>
+<rect x="-38" y="-27.5" width="24" height="53" rx="12" fill="#0C1B2D"/>
+<rect x="14" y="-27.5" width="24" height="53" rx="12" fill="#0C1B2D"/>
+</g>
+</svg>

@@ -1,10 +1,10 @@
 /* The launcher, in the meeting board's language (dashboard.css): a dark top bar and a dark left
    column, here holding the form where the board holds captions, and a white sheet on the right that
-   lists meetings the way the board lists jobs. One accent (#d9481f) marks Sparkie being active; ended
+   lists meetings the way the board lists jobs. One accent (the mark's mint on dark, its deep green on white) marks Sparkie being active; ended
    meetings are grey and failures red. Thin rules, 2-4 px corners, no pills, dots or motion.
    TYPE Schibsted Grotesk 400/500/600, tabular figures for numbers and times. */
 :root{color-scheme:light;--dark:#141414;--dark-2:#1f1f1f;--on-dark:#f2f2ee;--dim:#9b9b95;--ink:#1b1b1b;--soft:#55554f;--mute:#85857e;
-  --line:#e2e2dd;--rule-dark:#2f2f2c;--accent:#d9481f;--bad:#b42318;
+  --line:#e2e2dd;--rule-dark:#2f2f2c;--accent:#62ead6;--bad:#b42318;
   --font:"Schibsted Grotesk","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif}
 *{box-sizing:border-box;min-width:0}
 html,body{margin:0;min-height:100%}
@@ -18,7 +18,8 @@ button,input{font:inherit}
 
 /* top bar */
 .top{grid-column:1/-1;display:flex;align-items:center;gap:24px;padding:0 28px;color:var(--on-dark);border-bottom:1px solid #2a2a2a}
-.brand{font-size:20px;font-weight:600;letter-spacing:-.01em}
+.brand{display:flex;align-items:center;gap:8px;font-size:20px;font-weight:600;letter-spacing:-.01em}
+.mark{flex:none;width:28px;height:28px}
 .account{margin-left:auto;display:flex;align-items:center;gap:20px;font-size:16px;color:var(--dim)}
 .account a,.link{color:var(--on-dark);text-decoration:none;border:0;background:none;padding:0;cursor:pointer;border-bottom:1px solid #5c5c57}
 .account a:hover,.link:hover{border-bottom-color:var(--on-dark)}
@@ -41,7 +42,7 @@ summary{cursor:pointer;width:fit-content}
 details form{margin-top:14px}
 
 /* right: the meetings sheet */
-.sheet{background:#fff;padding:20px 28px 28px}
+.sheet{--accent:#11594c;background:#fff;padding:20px 28px 28px}
 .sheet-head{display:flex;align-items:baseline;gap:16px;padding-bottom:10px;border-bottom:2px solid var(--ink)}
 h2{font-size:24px;font-weight:600;letter-spacing:-.015em}
 .counts{font-size:15px;color:var(--mute)}

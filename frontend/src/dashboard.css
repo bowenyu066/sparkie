@@ -1,11 +1,11 @@
 /* VOICE work: a screen the whole meeting reads from a Zoom share at a glance
    IDEA a TV control room: subtitles on the program monitor, the run sheet beside it
    PICTURE the job with the latest news, large: its own timeline strip and full result; other jobs as one-line rows
-   COLOUR caption column near-black #141414, board white, ink #1b1b1b, hairlines #e2e2dd, one accent #d9481f (running, Sparkie), failure #b42318
+   COLOUR caption column near-black #141414, board white, ink #1b1b1b, hairlines #e2e2dd, one accent (running, Sparkie): the mark's mint #62ead6 on dark, its deep green #11594c on white, failure #b42318
    TYPE Schibsted Grotesk (a newsroom face) 400/500/600 only, tabular figures for times; ?font= swaps it to compare
    LAYOUT fixed 1280x720 stage scaled to fit: dark top bar and caption column, white run sheet right, owners at its foot */
 :root{color-scheme:light;--dark:#141414;--dark-2:#1f1f1f;--on-dark:#f2f2ee;--dim:#9b9b95;--ink:#1b1b1b;--soft:#55554f;--mute:#85857e;
-  --line:#e2e2dd;--accent:#d9481f;--done:#bdbdb6;--bad:#b42318;
+  --line:#e2e2dd;--accent:#62ead6;--done:#bdbdb6;--bad:#b42318;
   --font:"Schibsted Grotesk","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",system-ui,sans-serif}
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%;margin:0}
@@ -20,7 +20,8 @@ h2,h3,p{margin:0}
 
 /* top bar */
 .top{grid-column:1/-1;display:flex;align-items:center;gap:24px;padding:0 28px;color:var(--on-dark);border-bottom:1px solid #2a2a2a}
-.brand{font-size:20px;font-weight:600;letter-spacing:-.01em}
+.brand{display:flex;align-items:center;gap:8px;font-size:20px;font-weight:600;letter-spacing:-.01em}
+.mark{flex:none;width:28px;height:28px}
 .meeting{font-size:16px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .clock{font-size:16px;color:var(--dim)}
 .people{margin-left:auto;display:flex;gap:22px;height:100%}
@@ -46,6 +47,7 @@ h2,h3,p{margin:0}
 .earlier p{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 
 /* work column */
+.work,.report,.player{--accent:#11594c}
 .work{background:#fff;display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;overflow:hidden}
 .work-head{display:flex;align-items:baseline;gap:16px;padding:20px 28px 10px}
 .work-head h2{font-size:24px;font-weight:600;letter-spacing:-.015em}
@@ -91,6 +93,7 @@ h2,h3,p{margin:0}
    at 640x360, so only what reads at half size stays: the reply, the current job, two more rows */
 .camera #stage{grid-template-columns:560px 1fr;grid-template-rows:72px 1fr}
 .camera .brand{font-size:28px}
+.camera .mark{width:38px;height:38px}
 .camera .clock{font-size:26px;color:var(--on-dark)}
 .camera .meeting,.camera .people,.camera .earlier,.camera .owners,.camera .jobs li.older{display:none}
 .camera .voice{padding:28px 32px 28px 30px;gap:14px}
@@ -119,9 +122,15 @@ h2,h3,p{margin:0}
 .camera .r-who,.camera .r-st{display:none}
 
 /* replay bar, outside the shared stage */
+.captions{position:fixed;left:0;right:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;padding:0 4% .35em;
+  box-sizing:border-box;overflow:hidden;color:#f2f2ee;font-family:var(--font);line-height:1.22;text-align:center}
+.captions[hidden]{display:none}
+.captions p{margin:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.captions b{font-weight:600;color:#9b9b95;margin-right:.35em}
+.captions .own b{color:var(--accent)}
 .player{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:min(720px,calc(100% - 32px));
   padding:8px 12px;border:1px solid #d6d6d0;border-radius:6px;background:#fff;font:15px/1 var(--font);color:var(--ink)}
-.player[hidden]{display:none}
+.player[hidden],.player [hidden]{display:none}
 .player button{min-width:64px;height:34px;border:1px solid var(--ink);border-radius:4px;background:var(--ink);color:#fff;font:500 15px/1 var(--font);cursor:pointer}
 .player button:hover{background:#333}
 .player :focus-visible{outline:2px solid var(--accent);outline-offset:2px}

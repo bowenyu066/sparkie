@@ -143,4 +143,9 @@ uv run --frozen python -m sparkie.scout_replay eval/meetings/workshop_planning.j
 uv run --frozen python scripts/dashboard_fixture.py output/zoom/<session> frontend/public/demo/my-meeting.json
 ```
 
+Sparkie doesn't keep a meeting's audio. If you have a recording that starts where the session did, put it next to
+the timeline and name it there with `"audio": "my-meeting.m4a"`. The board then plays the recording and follows
+its clock. A `"captions"` list of `[start ms, end ms, speaker, words]` in the same file is shown under the board as
+subtitles.
+
 See [eval/](../eval) for the scripted meetings and the offline replay checks.

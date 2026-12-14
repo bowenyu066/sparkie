@@ -14,7 +14,7 @@
   <div id="stage" aria-live="polite">
 
     <header class="top">
-      <div class="brand">Sparkie</div>
+      <div class="brand"><svg class="mark" viewBox="0 0 240 240" aria-hidden="true"><g transform="translate(120 129)"><path d="M32 -53 55 -92" stroke="#62ead6" stroke-width="12" stroke-linecap="round"/><circle cx="57" cy="-95" r="16" fill="#ffcf5c"/><path d="M-96 -14C-96 -48 -73 -67 -41 -67H41C74 -67 96 -47 96 -14V10C96 45 74 65 41 65H-7L-49 90Q-62 97 -59 80L-57 63C-83 58 -96 38 -96 10Z" fill="#62ead6"/><rect x="-38" y="-27.5" width="24" height="53" rx="12" fill="#0c1b2d"/><rect x="14" y="-27.5" width="24" height="53" rx="12" fill="#0c1b2d"/></g></svg>Sparkie</div>
       <div id="title" class="meeting">Meeting</div>
       <div id="clock" class="clock num">00:00</div>
       <ul id="people" class="people" aria-label="Participants"></ul>
@@ -48,6 +48,7 @@
   </div>
 </div>
 
+<div id="captions" class="captions" hidden aria-hidden="true"></div>
 <nav id="player" class="player" hidden aria-label="Replay">
   <button id="play" type="button">Play</button>
   <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Replay position">
